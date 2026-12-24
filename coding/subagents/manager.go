@@ -51,6 +51,7 @@ type InvokeSpec struct {
 	Verdict             bool   `json:"verdict,omitempty"`
 	reuseWorktreePath   string // internal: reuse an existing preserved worktree on local Migrate
 	reuseWorktreeBranch string // internal: branch paired with reuseWorktreePath
+	gateLease           *Lease // internal: pre-acquired capacity-gate lease (wave batches)
 }
 
 // InvokeResult is returned when a subagent is launched (and optionally waited on).
@@ -108,6 +109,12 @@ type Manager struct {
 	extraProviders []ExtraChildToolProvider
 	idleTTL        time.Duration
 	disposed       bool
+	gate           *Gate // capacity gate, lazily built when capacityGate.enabled
+	ledger         *Ledger
+	queued         []queuedTask
+	queueSeq       uint64 // queued-task IDs (queued-N)
+	batchSeq       uint64 // batch IDs (batch-N); separate so IDs stay contiguous
+	dispatching    bool
 }
 
 type subagentInstance struct {
@@ -143,6 +150,8 @@ type subagentInstance struct {
 	migrating            bool
 	closed               bool
 	killed               bool
+	gateLease            *Lease // held only during a turn when the capacity gate is on
+	gateRoute            string // route name for gate re-acquisition on idle wakes
 	suppressParentNotify bool // µPi: C0 — skip parent reports & hub notifications on user pause/stop
 	inFlightTools        int  // µPi: #96 active tool executions; 0 means safe to interrupt model generation
 	steerInterrupted     bool // µPi: #96 true when deliver() aborted active generation to steer immediately
@@ -220,6 +229,588 @@ func (m *Manager) Config() Config {
 		return DefaultConfig()
 	}
 	return LoadConfig(m.rootSess.Services().SettingsManager())
+}
+
+// resolveGateRoute maps an invoke spec to a route without acquiring a
+// lease: explicit host route, role override route, or largest-free worker
+// selection for auto/empty/inherit hosts. Non-route hosts are rejected
+// when the gate is enabled.
+func (m *Manager) resolveGateRoute(cfg Config, spec InvokeSpec) (RouteSpec, bool, error) {
+	host := strings.TrimSpace(spec.Host)
+	if host != "" {
+		if route, ok := m.gate.Route(host); ok {
+			return route, true, nil
+		}
+	}
+	if ov, ok := cfg.Roles[strings.ToLower(strings.TrimSpace(spec.TypeName))]; ok && strings.TrimSpace(ov.Route) != "" {
+		route, ok := m.gate.Route(strings.TrimSpace(ov.Route))
+		if !ok {
+			return RouteSpec{}, false, fmt.Errorf("capacity gate: role %q references unknown route %q", spec.TypeName, ov.Route)
+		}
+		return route, true, nil
+	}
+	if host == "" || strings.EqualFold(host, "inherit") || strings.EqualFold(host, "auto") {
+		return RouteSpec{}, false, nil
+	}
+	return RouteSpec{}, false, fmt.Errorf("capacity gate: host %q is not a configured route", host)
+}
+
+// gateRequiredProvider derives the provider a spec's model is pinned to, so
+// placement can filter candidate routes before choosing one. It returns ""
+// when the model does not name a provider explicitly (empty/inherit, bare
+// model ID, or unmapped tier): those resolve against whichever route is
+// picked. Precedence mirrors resolveGateModel: explicit spec model, role
+// override, then tier mapping.
+func gateRequiredProvider(cfg Config, spec InvokeSpec) string {
+	candidate := strings.TrimSpace(spec.Model)
+	if candidate == "" || strings.EqualFold(candidate, "inherit") {
+		if ov, ok := cfg.Roles[strings.ToLower(strings.TrimSpace(spec.TypeName))]; ok && strings.TrimSpace(ov.Model) != "" && !strings.EqualFold(strings.TrimSpace(ov.Model), "inherit") {
+			candidate = ov.Model
+		}
+	}
+	if candidate == "" || strings.EqualFold(candidate, "inherit") {
+		return ""
+	}
+	if mapped, ok := cfg.Tiers[strings.ToLower(candidate)]; ok {
+		if mapped == "" || strings.EqualFold(mapped, "inherit") {
+			return ""
+		}
+		candidate = mapped
+	} else if lower := strings.ToLower(candidate); lower == "fast" || lower == "balanced" || lower == "strong" {
+		return ""
+	}
+	if prov, _, ok := strings.Cut(candidate, "/"); ok {
+		return strings.TrimSpace(prov)
+	}
+	return ""
+}
+
+// gateAcquireLocked resolves the route for a gated invoke and reserves a
+// lease. Caller must hold m.mu and have built m.gate.
+func (m *Manager) gateAcquireLocked(cfg Config, spec InvokeSpec) (*Lease, RouteSpec, error) {
+	route, named, err := m.resolveGateRoute(cfg, spec)
+	if err != nil {
+		return nil, RouteSpec{}, err
+	}
+	if !named {
+		lease, err := m.gate.AcquireWorker("", 0, gateRequiredProvider(cfg, spec))
+		if err != nil {
+			return nil, RouteSpec{}, err
+		}
+		route, _ := m.gate.Route(lease.RouteName)
+		return lease, route, nil
+	}
+	if route.Name == m.gate.leadRoute {
+		lease, err := m.gate.AcquireLead("", 0)
+		return lease, route, err
+	}
+	lease, err := m.gate.AcquireRoute(route.Name, "", 0)
+	return lease, route, err
+}
+
+func (m *Manager) gateAcquireNamed(route RouteSpec, spec InvokeSpec) (*Lease, RouteSpec, error) {
+	if route.Name == m.gate.leadRoute {
+		lease, err := m.gate.AcquireLead("", 0)
+		return lease, route, err
+	}
+	lease, err := m.gate.AcquireRoute(route.Name, "", 0)
+	return lease, route, err
+}
+
+// queuedTask is a batch task waiting for capacity. Wave groups share a
+// BatchID and dispatch all-or-nothing. Target is the resolved wait
+// description (route name, "provider:<name>", or "auto"); WaitFor is the
+// route name or provider the task is waiting on ("" for unpinned pool
+// tasks), used for per-route queue-depth reporting.
+type queuedTask struct {
+	ID          string
+	BatchID     string
+	Spec        InvokeSpec
+	ParentID    string
+	ParentDepth int
+	Wave        bool
+	Target      string
+	WaitFor     string
+}
+
+// ensureGate builds the capacity gate when enabled and returns it.
+func (m *Manager) ensureGate() *Gate {
+	if m == nil {
+		return nil
+	}
+	cfg := m.Config()
+	if !cfg.CapacityGate.Enabled {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.gate == nil {
+		m.gate = NewGate(cfg)
+	}
+	return m.gate
+}
+
+// ensureLedger opens the delegation ledger when the gate is enabled.
+// SharedLedgerPath wins; otherwise the ledger lives beside the root
+// session file. Returns nil when the root session has no path.
+func (m *Manager) ensureLedger() *Ledger {
+	if m == nil || m.rootSess == nil {
+		return nil
+	}
+	cfg := m.Config()
+	if !cfg.CapacityGate.Enabled {
+		return nil
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.ledger != nil {
+		return m.ledger
+	}
+	path := strings.TrimSpace(cfg.CapacityGate.SharedLedgerPath)
+	if path == "" {
+		if rootPath := m.rootSess.Path(); rootPath != "" {
+			path = filepath.Join(filepath.Dir(rootPath), "delegation-ledger.db")
+		}
+	}
+	if path == "" {
+		return nil
+	}
+	l, err := OpenLedger(path)
+	if err != nil {
+		return nil
+	}
+	if _, _, recErr := l.RecoverOnOpen(context.Background()); recErr != nil {
+		// Recovery reporting is best-effort; the ledger remains usable.
+		_ = recErr
+	}
+	m.ledger = l
+	return l
+}
+
+// recordDispatch persists batch/task/run/lease rows for a gated launch.
+// Called at registration, before the first turn starts.
+func (m *Manager) recordDispatch(inst *subagentInstance, batchID string, lease *Lease) {
+	l := m.ensureLedger()
+	if l == nil || lease == nil {
+		return
+	}
+	taskID := "task-" + inst.id
+	runID := "run-" + inst.id
+	_ = l.RecordBatch(batchID, inst.parentID, false)
+	_ = l.RecordTask(taskID, batchID, inst.typeName, lease.RouteName, "running", 0)
+	_ = l.RecordRun(runID, taskID, 1, inst.id, inst.transcriptPath, "running")
+	_ = l.RecordLease(lease.ID, runID, lease.RouteName)
+}
+
+// recordTurnEnd persists a terminal event and releases the ledger lease
+// for a gated turn. turnErr empty means completed.
+func (m *Manager) recordTurnEnd(inst *subagentInstance, lease *Lease, turnErr string) {
+	l := m.ensureLedger()
+	if l == nil || lease == nil {
+		return
+	}
+	kind, state := "completed", "completed"
+	if turnErr != "" {
+		kind, state = "failed", "failed"
+	}
+	runID := "run-" + inst.id
+	_ = l.RecordEvent(fmt.Sprintf("%s:%s:%d", runID, kind, time.Now().UnixNano()), runID, kind, "")
+	_ = l.MarkRunState(runID, state)
+	_ = l.SetTaskState("task-"+inst.id, state)
+	_, _ = l.ReleaseLease(lease.ID, state)
+}
+
+// queuedTarget resolves what a queued task is waiting on: the pinned
+// route name, "provider:<name>" for a provider-filtered model, or "auto"
+// for an unpinned pool task. waitFor is the route name or provider used
+// for per-route queue-depth counts ("" for unpinned pool tasks).
+func (m *Manager) queuedTarget(cfg Config, spec InvokeSpec) (target, waitFor string) {
+	if route, named, err := m.resolveGateRoute(cfg, spec); err == nil && named {
+		return route.Name, route.Name
+	}
+	if provider := gateRequiredProvider(cfg, spec); provider != "" {
+		return "provider:" + provider, provider
+	}
+	return "auto", ""
+}
+
+func (m *Manager) enqueueQueued(cfg Config, batchID string, spec InvokeSpec, parentID string, parentDepth int, wave bool) string {
+	target, waitFor := m.queuedTarget(cfg, spec)
+	m.mu.Lock()
+	m.queueSeq++
+	id := fmt.Sprintf("queued-%d", m.queueSeq)
+	m.queued = append(m.queued, queuedTask{
+		ID:          id,
+		BatchID:     batchID,
+		Spec:        spec,
+		ParentID:    parentID,
+		ParentDepth: parentDepth,
+		Wave:        wave,
+		Target:      target,
+		WaitFor:     waitFor,
+	})
+	m.mu.Unlock()
+	// Persist the queued task so a restart can see what never launched.
+	if l := m.ensureLedger(); l != nil {
+		_ = l.RecordBatch(batchID, parentID, wave)
+		_ = l.RecordTask(id, batchID, spec.TypeName, target, "queued", 0)
+	}
+	return id
+}
+
+// dispatchQueued launches queued tasks in FIFO order while capacity allows.
+// Wave groups dispatch all-or-nothing. Returns the instances launched.
+// Safe to call concurrently; a second caller returns immediately while a
+// dispatch is in progress.
+func (m *Manager) dispatchQueued(ctx context.Context) []InvokeResult {
+	if m == nil || m.gate == nil {
+		return nil
+	}
+	m.mu.Lock()
+	if m.dispatching || len(m.queued) == 0 {
+		m.mu.Unlock()
+		return nil
+	}
+	m.dispatching = true
+	head := m.queued[0]
+	m.mu.Unlock()
+	defer func() {
+		m.mu.Lock()
+		m.dispatching = false
+		m.mu.Unlock()
+	}()
+
+	m.mu.Lock()
+	if len(m.queued) == 0 || !m.queued[0].Wave {
+		entry := m.queued[0]
+		m.queued = m.queued[1:]
+		m.mu.Unlock()
+		spec := entry.Spec
+		spec.ParentID = entry.ParentID
+		spec.Depth = entry.ParentDepth + 1
+		if res, err := m.Invoke(ctx, spec); err == nil {
+			if l := m.ensureLedger(); l != nil {
+				_ = l.SetTaskState(entry.ID, "running")
+			}
+			return []InvokeResult{res}
+		} else {
+			// Capacity vanished between check and launch: requeue at head.
+			m.mu.Lock()
+			m.queued = append([]queuedTask{entry}, m.queued...)
+			m.mu.Unlock()
+			return nil
+		}
+	}
+	// Wave head: reserve all leases for the group, then launch.
+	m.mu.Unlock()
+	return m.dispatchWaveGroup(ctx, head.BatchID)
+}
+
+// dispatchWaveGroup reserves leases for every queued task in a wave batch
+// and launches them with pre-acquired leases. If any reservation fails,
+// all reserved leases are released and the group stays queued.
+func (m *Manager) dispatchWaveGroup(ctx context.Context, batchID string) []InvokeResult {
+	cfg := m.Config()
+	m.mu.Lock()
+	var group []queuedTask
+	rest := m.queued[:0]
+	for _, q := range m.queued {
+		if q.Wave && q.BatchID == batchID {
+			group = append(group, q)
+		} else {
+			rest = append(rest, q)
+		}
+	}
+	m.queued = rest
+	m.mu.Unlock()
+
+	type reserved struct {
+		entry queuedTask
+		lease *Lease
+	}
+	var held []reserved
+	var launched []InvokeResult
+	for _, entry := range group {
+		spec := entry.Spec
+		spec.ParentID = entry.ParentID
+		spec.Depth = entry.ParentDepth + 1
+		route, named, err := m.resolveGateRoute(cfg, spec)
+		if err != nil {
+			goto rollback
+		}
+		var lease *Lease
+		if !named {
+			lease, err = m.gate.AcquireWorker("", 0, gateRequiredProvider(cfg, spec))
+			if err == nil {
+				route, _ = m.gate.Route(lease.RouteName)
+			}
+		} else if route.Name == m.gate.leadRoute {
+			lease, err = m.gate.AcquireLead("", 0)
+		} else {
+			lease, err = m.gate.AcquireRoute(route.Name, "", 0)
+		}
+		if err != nil {
+			goto rollback
+		}
+		held = append(held, reserved{entry: entry, lease: lease})
+	}
+	for idx, h := range held {
+		spec := h.entry.Spec
+		spec.ParentID = h.entry.ParentID
+		spec.Depth = h.entry.ParentDepth + 1
+		spec.gateLease = h.lease
+		if res, err := m.Invoke(ctx, spec); err != nil {
+			m.gate.Release(h.lease.ID, "setup_failed")
+			for _, remaining := range held[idx+1:] {
+				m.gate.Release(remaining.lease.ID, "setup_failed")
+			}
+			break
+		} else {
+			if l := m.ensureLedger(); l != nil {
+				_ = l.SetTaskState(h.entry.ID, "running")
+			}
+			launched = append(launched, res)
+		}
+	}
+	return launched
+
+rollback:
+	for _, h := range held {
+		m.gate.Release(h.lease.ID, "setup_failed")
+	}
+	m.mu.Lock()
+	m.queued = append(group, m.queued...)
+	m.mu.Unlock()
+	return nil
+}
+
+type queuedOutcome struct {
+	ID       string `json:"id"`
+	BatchID  string `json:"batch_id"`
+	TypeName string `json:"type_name,omitempty"`
+	Host     string `json:"host,omitempty"`
+	Status   string `json:"status"`
+}
+
+// rejectedOutcome reports one batch entry that was not admitted, with its
+// position in the caller's array and the reason. Non-wave batches admit the
+// valid subset and report rejects here instead of vetoing the whole batch.
+type rejectedOutcome struct {
+	Index    int    `json:"index"`
+	TypeName string `json:"type_name,omitempty"`
+	Host     string `json:"host,omitempty"`
+	Reason   string `json:"reason"`
+}
+
+// executeInvokeGated is the capacity-gate path for invoke_subagent batches:
+// pre-validate each entry, then gate per task (or reserve a wave), and
+// return explicit launched/queued/rejected outcomes. Non-wave batches
+// partial-admit: one invalid entry is reported by index and the valid
+// subset proceeds. Waves stay all-or-nothing by design, with the offending
+// index named in the error.
+func (m *Manager) executeInvokeGated(ctx context.Context, parentID string, parentDepth int, specs []InvokeSpec, wait, wave bool) (extension.AgentToolResult, error) {
+	cfg := m.Config()
+	m.mu.Lock()
+	m.batchSeq++
+	batchID := fmt.Sprintf("batch-%d", m.batchSeq)
+	m.mu.Unlock()
+
+	var prepared []InvokeSpec
+	var preparedIdx []int
+	var rejected []rejectedOutcome
+	for i, spec := range specs {
+		if parentID != jobs.RootAgentID {
+			spec.ParentID = parentID
+		}
+		spec.Depth = parentDepth + 1
+		if wait {
+			spec.SilentParent = true
+		}
+		var reason string
+		switch {
+		case spec.Depth > cfg.MaxDepth:
+			reason = fmt.Sprintf("depth %d exceeds maxDepth %d", spec.Depth, cfg.MaxDepth)
+		default:
+			if _, ok := m.ResolveRole(spec.TypeName); !ok {
+				reason = fmt.Sprintf("unknown subagent type %q", spec.TypeName)
+			} else if _, _, err := m.resolveGateRoute(cfg, spec); err != nil {
+				reason = err.Error()
+			}
+		}
+		if reason != "" {
+			if wave {
+				return extension.AgentToolResult{}, fmt.Errorf("capacity gate: wave rejected at index %d: %s", i, reason)
+			}
+			rejected = append(rejected, rejectedOutcome{Index: i, TypeName: spec.TypeName, Host: spec.Host, Reason: reason})
+			continue
+		}
+		prepared = append(prepared, spec)
+		preparedIdx = append(preparedIdx, i)
+	}
+
+	if wave {
+		return m.executeWaveGated(ctx, batchID, prepared, wait)
+	}
+
+	var launched []InvokeResult
+	var queued []queuedOutcome
+	for pos, spec := range prepared {
+		var res InvokeResult
+		var err error
+		if wait {
+			res, err = m.InvokeAndWait(ctx, spec)
+		} else {
+			res, err = m.Invoke(ctx, spec)
+		}
+		if err != nil {
+			if errors.Is(err, ErrNoCapacity) {
+				target, _ := m.queuedTarget(cfg, spec)
+				qid := m.enqueueQueued(cfg, batchID, spec, spec.ParentID, spec.Depth-1, false)
+				queued = append(queued, queuedOutcome{ID: qid, BatchID: batchID, TypeName: spec.TypeName, Host: target, Status: "queued"})
+				continue
+			}
+			rejected = append(rejected, rejectedOutcome{Index: preparedIdx[pos], TypeName: spec.TypeName, Host: spec.Host, Reason: err.Error()})
+			continue
+		}
+		launched = append(launched, res)
+	}
+	if wait && len(queued) > 0 {
+		m.waitForQueuedBatch(ctx, batchID)
+	}
+	return m.gatedInvokeResult(launched, queued, rejected, batchID, wait), nil
+}
+
+func (m *Manager) executeWaveGated(ctx context.Context, batchID string, prepared []InvokeSpec, wait bool) (extension.AgentToolResult, error) {
+	cfg := m.Config()
+	type reserved struct {
+		spec  InvokeSpec
+		lease *Lease
+	}
+	var held []reserved
+	for _, spec := range prepared {
+		route, named, err := m.resolveGateRoute(cfg, spec)
+		if err != nil {
+			for _, h := range held {
+				m.gate.Release(h.lease.ID, "setup_failed")
+			}
+			return extension.AgentToolResult{}, err
+		}
+		var lease *Lease
+		if !named {
+			lease, err = m.gate.AcquireWorker("", 0, gateRequiredProvider(cfg, spec))
+		} else if route.Name == m.gate.leadRoute {
+			lease, err = m.gate.AcquireLead("", 0)
+		} else {
+			lease, err = m.gate.AcquireRoute(route.Name, "", 0)
+		}
+		if err != nil {
+			for _, h := range held {
+				m.gate.Release(h.lease.ID, "setup_failed")
+			}
+			if errors.Is(err, ErrNoCapacity) {
+				var queued []queuedOutcome
+				for _, s := range prepared {
+					target, _ := m.queuedTarget(cfg, s)
+					qid := m.enqueueQueued(cfg, batchID, s, s.ParentID, s.Depth-1, true)
+					queued = append(queued, queuedOutcome{ID: qid, BatchID: batchID, TypeName: s.TypeName, Host: target, Status: "queued"})
+				}
+				return m.gatedInvokeResult(nil, queued, nil, batchID, wait), nil
+			}
+			return extension.AgentToolResult{}, err
+		}
+		held = append(held, reserved{spec: spec, lease: lease})
+	}
+	var launched []InvokeResult
+	for idx, h := range held {
+		spec := h.spec
+		spec.gateLease = h.lease
+		var res InvokeResult
+		var err error
+		if wait {
+			res, err = m.InvokeAndWait(ctx, spec)
+		} else {
+			res, err = m.Invoke(ctx, spec)
+		}
+		if err != nil {
+			// Release leases for specs that never launched; launched
+			// instances own their leases now.
+			for _, remaining := range held[idx+1:] {
+				m.gate.Release(remaining.lease.ID, "setup_failed")
+			}
+			return m.partialInvokeResult(launched, nil, batchID, err)
+		}
+		launched = append(launched, res)
+	}
+	return m.gatedInvokeResult(launched, nil, nil, batchID, wait), nil
+}
+
+// waitForQueuedBatch dispatches queued tasks for a batch until none remain
+// queued, then waits for dispatched instances to settle.
+func (m *Manager) waitForQueuedBatch(ctx context.Context, batchID string) {
+	for {
+		launched := m.dispatchQueued(ctx)
+		for _, res := range launched {
+			if inst := m.lookup(res.ID); inst != nil {
+				select {
+				case <-inst.done:
+				case <-ctx.Done():
+					return
+				}
+			}
+		}
+		m.mu.Lock()
+		remaining := 0
+		for _, q := range m.queued {
+			if q.BatchID == batchID {
+				remaining++
+			}
+		}
+		m.mu.Unlock()
+		if remaining == 0 {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(25 * time.Millisecond):
+		}
+	}
+}
+
+func (m *Manager) gatedInvokeResult(launched []InvokeResult, queued []queuedOutcome, rejected []rejectedOutcome, batchID string, wait bool) extension.AgentToolResult {
+	if launched == nil {
+		launched = []InvokeResult{}
+	}
+	meta := map[string]any{"batch_id": batchID, "subagents": launched}
+	if len(queued) > 0 {
+		meta["queued"] = queued
+	}
+	if len(rejected) > 0 {
+		meta["rejected"] = rejected
+	}
+	verb := "Launched"
+	if wait {
+		verb = "Completed"
+	}
+	msg := fmt.Sprintf("%s subagent(s) (batch %s):\n%s", verb, batchID, marshalToolJSON(launched))
+	if len(launched) == 0 && len(queued) > 0 {
+		msg += fmt.Sprintf("\n(all routes full — %d task(s) queued for capacity)", len(queued))
+	}
+	if len(queued) > 0 {
+		msg += fmt.Sprintf("\nQueued (batch %s):\n%s", batchID, marshalToolJSON(queued))
+	}
+	if len(rejected) > 0 {
+		msg += fmt.Sprintf("\nRejected (batch %s):\n%s", batchID, marshalToolJSON(rejected))
+	}
+	return textToolResult(msg, meta)
+}
+
+func (m *Manager) partialInvokeResult(launched []InvokeResult, queued []queuedOutcome, batchID string, err error) (extension.AgentToolResult, error) {
+	meta := map[string]any{"batch_id": batchID, "subagents": launched, "error": err.Error()}
+	if len(queued) > 0 {
+		meta["queued"] = queued
+	}
+	return textToolResult(fmt.Sprintf("batch %s partially completed before error: %v", batchID, err), meta), err
 }
 
 // DefineRole registers a dynamic custom subagent role for this session.
@@ -491,50 +1082,83 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 	}
 
 	// Atomically check disposal, resolve host capacity, and reserve global + per-host concurrency slots under m.mu.
+	// When the capacity gate is enabled, a gate lease replaces the legacy
+	// inFlight/hostInFlight reservation.
 	m.mu.Lock()
 	if m.disposed {
 		m.mu.Unlock()
 		return InvokeResult{}, nil, errors.New("subagent manager is disposed")
 	}
-	runningCount := m.inFlight
-	for _, inst := range m.instances {
-		inst.mu.Lock()
-		if inst.running && !inst.closed {
-			runningCount++
+	var chosenHost resolvedHost
+	var hostKey string
+	var gateLease *Lease
+	var gateRoute RouteSpec
+	gated := cfg.CapacityGate.Enabled
+	if gated {
+		if m.gate == nil {
+			m.gate = NewGate(cfg)
 		}
-		inst.mu.Unlock()
-	}
-	if runningCount >= cfg.MaxConcurrent {
-		m.mu.Unlock()
-		return InvokeResult{}, nil, fmt.Errorf("subagent concurrency limit reached (%d/%d running)", runningCount, cfg.MaxConcurrent)
-	}
-	chosenHost, hostErr := m.resolveHostLocked(cfg, spec.Host)
-	if hostErr != nil {
-		m.mu.Unlock()
-		return InvokeResult{}, nil, hostErr
-	}
-	hostKey := strings.ToLower(strings.TrimSpace(chosenHost.name))
-	if hostKey == "" {
-		if rootRemote := m.rootSess.Remote(); rootRemote != nil {
-			if t, ok := rootRemote.Target(); ok {
-				hostKey = strings.ToLower(strings.TrimSpace(t.Host))
+		if spec.gateLease != nil {
+			// Wave batches reserve leases up front; use the pre-acquired one.
+			gateLease = spec.gateLease
+			if route, ok := m.gate.Route(gateLease.RouteName); ok {
+				gateRoute = route
+				chosenHost = resolvedHost{name: route.Name, target: route.Target, maxConcurrent: route.MaxConcurrent}
+			}
+			hostKey = strings.ToLower(strings.TrimSpace(gateLease.RouteName))
+		} else {
+			lease, route, err := m.gateAcquireLocked(cfg, spec)
+			if err != nil {
+				m.mu.Unlock()
+				return InvokeResult{}, nil, err
+			}
+			gateLease = lease
+			gateRoute = route
+			chosenHost = resolvedHost{name: route.Name, target: route.Target, maxConcurrent: route.MaxConcurrent}
+			hostKey = strings.ToLower(strings.TrimSpace(route.Name))
+		}
+	} else {
+		runningCount := m.inFlight
+		for _, inst := range m.instances {
+			inst.mu.Lock()
+			if inst.running && !inst.closed {
+				runningCount++
+			}
+			inst.mu.Unlock()
+		}
+		if runningCount >= cfg.MaxConcurrent {
+			m.mu.Unlock()
+			return InvokeResult{}, nil, fmt.Errorf("subagent concurrency limit reached (%d/%d running)", runningCount, cfg.MaxConcurrent)
+		}
+		var hostErr error
+		chosenHost, hostErr = m.resolveHostLocked(cfg, spec.Host)
+		if hostErr != nil {
+			m.mu.Unlock()
+			return InvokeResult{}, nil, hostErr
+		}
+		hostKey = strings.ToLower(strings.TrimSpace(chosenHost.name))
+		if hostKey == "" {
+			if rootRemote := m.rootSess.Remote(); rootRemote != nil {
+				if t, ok := rootRemote.Target(); ok {
+					hostKey = strings.ToLower(strings.TrimSpace(t.Host))
+				}
+			}
+			if hostKey == "" {
+				hostKey = "local"
 			}
 		}
-		if hostKey == "" {
-			hostKey = "local"
+		m.inFlight++
+		if m.hostInFlight == nil {
+			m.hostInFlight = make(map[string]int)
 		}
+		m.hostInFlight[hostKey]++
 	}
-	m.inFlight++
-	if m.hostInFlight == nil {
-		m.hostInFlight = make(map[string]int)
-	}
-	m.hostInFlight[hostKey]++
 	extraProviders := append([]ExtraChildToolProvider(nil), m.extraProviders...)
 	m.mu.Unlock()
 
 	slotReserved := true
 	releaseSlot := func() {
-		if !slotReserved {
+		if gated || !slotReserved {
 			return
 		}
 		slotReserved = false
@@ -547,6 +1171,12 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 		m.mu.Unlock()
 	}
 	defer releaseSlot()
+	leaseTransferred := false
+	defer func() {
+		if gated && gateLease != nil && !leaseTransferred {
+			m.gate.Release(gateLease.ID, "setup_failed")
+		}
+	}()
 
 	// µPi: Item 10 — check subagent cache-reuse setting/kill-switch and default omitted type_name to "self".
 	if spec.Fork {
@@ -615,7 +1245,22 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 	var thinking ai.ModelThinkingLevel
 	if spec.Fork {
 		// µPi: Item 10 — fork inherits parent model & thinking level unless explicitly overridden in spec.
-		if strings.TrimSpace(spec.Model) != "" {
+		if gated {
+			// Gated forks must run on the leased route's provider: no
+			// cross-provider fallback, ever.
+			if strings.TrimSpace(spec.Model) != "" {
+				var merr error
+				model, merr = resolveGateModel(rootSvcs.ModelRuntime(), cfg, roleSpec.Name, spec.Model, "", gateRoute, parentModel)
+				if merr != nil {
+					return InvokeResult{}, nil, merr
+				}
+			} else {
+				if parentModel == nil || parentModel.ProviderID() != gateRoute.Provider {
+					return InvokeResult{}, nil, fmt.Errorf("capacity gate: fork inherits parent model, which is not on route %q provider %q", gateRoute.Name, gateRoute.Provider)
+				}
+				model = parentModel
+			}
+		} else if strings.TrimSpace(spec.Model) != "" {
 			model = ResolveModel(rootSvcs.ModelRuntime(), cfg, roleSpec.Name, spec.Model, "", parentModel)
 		} else {
 			model = parentModel
@@ -625,6 +1270,16 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 		} else {
 			thinking = ai.ClampThinkingLevel(model, parentThinking)
 		}
+	} else if gated {
+		// Strict provider-bound resolution: the model must exist on the
+		// leased route's provider. ResolveModel's substring fallback is
+		// forbidden here — it silently placed ws224/ws226 work on ws222.
+		var merr error
+		model, merr = resolveGateModel(rootSvcs.ModelRuntime(), cfg, roleSpec.Name, spec.Model, roleSpec.Model, gateRoute, parentModel)
+		if merr != nil {
+			return InvokeResult{}, nil, merr
+		}
+		thinking = ResolveThinkingLevel(cfg, roleSpec.Name, spec.ThinkingLevel, roleSpec.ThinkingLevel, m.rootSess.ThinkingLevel(), model)
 	} else {
 		model = ResolveModel(rootSvcs.ModelRuntime(), cfg, roleSpec.Name, spec.Model, roleSpec.Model, m.rootSess.Model())
 		thinking = ResolveThinkingLevel(cfg, roleSpec.Name, spec.ThinkingLevel, roleSpec.ThinkingLevel, m.rootSess.ThinkingLevel(), model)
@@ -1181,10 +1836,12 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 		}
 	}
 	if m.disposed || parentDead {
-		m.inFlight--
-		m.hostInFlight[hostKey]--
-		if m.hostInFlight[hostKey] <= 0 {
-			delete(m.hostInFlight, hostKey)
+		if !gated {
+			m.inFlight--
+			m.hostInFlight[hostKey]--
+			if m.hostInFlight[hostKey] <= 0 {
+				delete(m.hostInFlight, hostKey)
+			}
 		}
 		slotReserved = false
 		m.mu.Unlock()
@@ -1211,10 +1868,19 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 	}
 	unsub := created.Session.Subscribe(inst.onAgentEvent)
 	m.instances[inst.id] = inst
-	m.inFlight--
-	m.hostInFlight[hostKey]--
-	if m.hostInFlight[hostKey] <= 0 {
-		delete(m.hostInFlight, hostKey)
+	if gated {
+		inst.gateLease = gateLease
+		inst.gateRoute = gateRoute.Name
+		leaseTransferred = true
+		m.mu.Unlock()
+		m.recordDispatch(inst, "single-"+inst.id, gateLease)
+		m.mu.Lock()
+	} else {
+		m.inFlight--
+		m.hostInFlight[hostKey]--
+		if m.hostInFlight[hostKey] <= 0 {
+			delete(m.hostInFlight, hostKey)
+		}
 	}
 	slotReserved = false
 	m.mu.Unlock()
@@ -1330,6 +1996,31 @@ func (m *Manager) List() []SubagentInfo {
 			LastMessage:    j.LastMessage,
 		})
 	}
+	// Queued capacity-gate tasks have no hub entry yet; surface them so
+	// operators can see pending work instead of treating it as lost.
+	m.mu.Lock()
+	queued := append([]queuedTask(nil), m.queued...)
+	m.mu.Unlock()
+	for _, q := range queued {
+		role := strings.TrimSpace(q.Spec.Role)
+		if role == "" {
+			role = q.Spec.TypeName
+		}
+		host := q.Target
+		if host == "" {
+			host = strings.TrimSpace(q.Spec.Host)
+		}
+		out = append(out, SubagentInfo{
+			ID:          q.ID,
+			ParentID:    q.ParentID,
+			Role:        role,
+			Type:        q.Spec.TypeName,
+			Host:        host,
+			State:       "queued",
+			StateDetail: "waiting for capacity",
+			LastMessage: "queued in batch " + q.BatchID,
+		})
+	}
 	return out
 }
 
@@ -1383,6 +2074,28 @@ func (m *Manager) killTree(id string) {
 	if inst := m.lookup(id); inst != nil {
 		inst.kill()
 	}
+}
+
+// CancelQueued removes one queued (not yet launched) task by its queued-N
+// ID and marks it cancelled in the ledger. Returns false when no queued
+// task has that ID. Wave groups keep their remaining members.
+func (m *Manager) CancelQueued(id string) bool {
+	if m == nil {
+		return false
+	}
+	m.mu.Lock()
+	for i, q := range m.queued {
+		if q.ID == id {
+			m.queued = append(m.queued[:i], m.queued[i+1:]...)
+			m.mu.Unlock()
+			if l := m.ensureLedger(); l != nil {
+				_ = l.SetTaskState(id, "cancelled")
+			}
+			return true
+		}
+	}
+	m.mu.Unlock()
+	return false
 }
 
 // Kill terminates a subagent and all of its descendant subagents recursively.
@@ -1521,12 +2234,35 @@ func (m *Manager) KillAll() {
 	if m == nil || m.hub == nil {
 		return
 	}
-	active := m.hub.ActiveSubagents()
-	if len(active) == 0 {
-		return
+	// Terminate every live instance, but only mid-turn instances are
+	// marked killed: an idle instance whose last turn completed keeps
+	// its completed state instead of being relabeled "killed".
+	for _, sub := range m.hub.ActiveSubagents() {
+		inst := m.lookup(sub.ID)
+		if inst == nil {
+			continue
+		}
+		inst.mu.Lock()
+		running := inst.running && !inst.closed
+		inst.mu.Unlock()
+		if running {
+			m.hub.Kill(sub.ID)
+		} else {
+			inst.stopIdle()
+		}
 	}
-	for _, sub := range active {
-		m.hub.Kill(sub.ID)
+	// Purge the capacity-gate queue too: killed queued tasks must not
+	// dispatch later as phantom completions.
+	m.mu.Lock()
+	purged := m.queued
+	m.queued = nil
+	m.mu.Unlock()
+	if len(purged) > 0 {
+		if l := m.ensureLedger(); l != nil {
+			for _, q := range purged {
+				_ = l.SetTaskState(q.ID, "cancelled")
+			}
+		}
 	}
 }
 
@@ -1760,6 +2496,28 @@ func (inst *subagentInstance) kill() {
 	}
 }
 
+// stopIdle terminates an idle instance whose last turn already completed,
+// without marking it killed: the runLoop exit keeps the completed terminal
+// state instead of relabeling a successful turn as a kill.
+func (inst *subagentInstance) stopIdle() {
+	inst.mu.Lock()
+	if inst.closed {
+		inst.mu.Unlock()
+		return
+	}
+	inst.closed = true
+	cancel := inst.cancel
+	sess := inst.sess
+	inst.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if sess != nil {
+		sess.RequestAbort()
+	}
+}
+
 // sendTurn delivers text to the subagent session, then runs any steering message that queued up while it ran.
 func (inst *subagentInstance) sendTurn(ctx context.Context, text string) error {
 	_, sendErr := inst.sess.Send(ctx, text)
@@ -1964,6 +2722,20 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 
 		inst.mu.Lock()
 		inst.running = false
+		// Per-turn lease: release at turn end; idle wakes re-acquire before
+		// the next turn (see tryGateWake).
+		hadGateLease := inst.gateLease != nil && inst.mgr.gate != nil
+		var endedLease *Lease
+		if hadGateLease {
+			endedLease = inst.gateLease
+			inst.mgr.gate.Release(endedLease.ID, "turn_complete")
+			inst.gateLease = nil
+		}
+		if inst.killed {
+			// A kill cancels the turn context; report "killed", not the
+			// indistinguishable "context canceled".
+			turnErr = "killed"
+		}
 		inst.lastErr = turnErr
 		inst.lastVerdict = inst.verdict
 		inst.lastNudges = nudges
@@ -1980,6 +2752,12 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 			}
 		}
 		inst.mu.Unlock()
+
+		// A released lease may unblock queued batch tasks.
+		if hadGateLease {
+			inst.mgr.recordTurnEnd(inst, endedLease, turnErr)
+			inst.mgr.dispatchQueued(ctx)
+		}
 
 		if ctx.Err() != nil || suppressed {
 			return false
@@ -2078,6 +2856,10 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 				if ctx.Err() != nil || isSuppressed() {
 					return
 				}
+				if !inst.tryGateWake(msg) {
+					idleTimer.Reset(idleTTL)
+					continue
+				}
 				formatted := hubMessageText(msg)
 				if !runPrompt(formatted, true) {
 					return
@@ -2096,6 +2878,10 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 				default:
 				}
 			}
+			if !inst.tryGateWake(msg) {
+				idleTimer.Reset(idleTTL)
+				continue
+			}
 			formatted := hubMessageText(msg)
 			if !runPrompt(formatted, true) {
 				return
@@ -2103,6 +2889,40 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 			idleTimer.Reset(idleTTL)
 		}
 	}
+}
+
+// tryGateWake re-acquires the gate lease for an idle wake. Returns true when
+// the turn may proceed (no gate, or lease acquired). On capacity denial the
+// message is requeued to the inbox and false is returned so the wake stays
+// pending instead of bypassing the gate.
+func (inst *subagentInstance) tryGateWake(msg jobs.HubMessage) bool {
+	if inst.mgr == nil || inst.mgr.gate == nil || inst.gateRoute == "" {
+		return true
+	}
+	var lease *Lease
+	var err error
+	if inst.gateRoute == inst.mgr.gate.leadRoute {
+		// Lead-route wakes go through the lead cap, not the route cap.
+		lease, err = inst.mgr.gate.AcquireLead(inst.id, 0)
+	} else {
+		lease, err = inst.mgr.gate.AcquireRoute(inst.gateRoute, inst.id, 0)
+	}
+	if err == nil {
+		inst.mu.Lock()
+		inst.gateLease = lease
+		inst.mu.Unlock()
+		return true
+	}
+	if errors.Is(err, ErrNoCapacity) {
+		select {
+		case inst.inbox <- msg:
+		default:
+			// Inbox full: drop rather than block the idle loop; the sender
+			// can re-deliver. Capacity denial is the common path here.
+		}
+		return false
+	}
+	return false
 }
 
 // hubMessageText is how another agent's message reaches an agent: as a user message, so it names its sender and says the user did not

@@ -145,7 +145,7 @@ func rootManageTool() extension.ToolDefinition {
 	return extension.ToolDefinition{
 		Name:          "manage_subagents",
 		Label:         "manage_subagents",
-		Description:   "Inspect or manage subagents on the hub: 'list' active/ended subagents, 'hosts' to inspect available execution hosts and free slots, 'migrate' to compact an idle subagent and move it to another host/model in one action, 'transcript' to read a subagent's recent transcript, 'kill' specific subagent IDs (and descendants), or 'kill_all'.",
+		Description:   "Inspect or manage subagents on the hub: 'list' active/ended subagents, 'hosts' to inspect available execution hosts and free slots, 'migrate' to compact an idle subagent and move it to another host/model in one action, 'transcript' to read a subagent's recent transcript, 'kill' specific subagent IDs (and descendants) or queued-N IDs to cancel a queued task, or 'kill_all'.",
 		PromptSnippet: "List subagents, check free hosts, migrate a subagent to another host/model, inspect transcripts, or stop subagents.",
 		Parameters: json.RawMessage(`{
 			"type": "object",
@@ -263,12 +263,16 @@ func (m *Manager) executeInvoke(ctx context.Context, parentID string, parentDept
 	var input struct {
 		Subagents []InvokeSpec `json:"subagents"`
 		Wait      bool         `json:"wait"`
+		Wave      bool         `json:"wave,omitempty"`
 	}
 	if err := json.Unmarshal(args, &input); err != nil {
 		return extension.AgentToolResult{}, fmt.Errorf("invalid invoke_subagent arguments: %w", err)
 	}
 	if len(input.Subagents) == 0 {
 		return extension.AgentToolResult{}, errors.New("subagents list must not be empty")
+	}
+	if m.ensureGate() != nil {
+		return m.executeInvokeGated(ctx, parentID, parentDepth, input.Subagents, input.Wait, input.Wave)
 	}
 
 	results := make([]InvokeResult, len(input.Subagents))
@@ -426,7 +430,9 @@ func (m *Manager) executeManage(ctx context.Context, args json.RawMessage) (exte
 		}
 		killed := make([]string, 0, len(input.IDs))
 		for _, id := range input.IDs {
-			if m.Kill(id) {
+			// Live instances go through Kill; queued (not yet launched)
+			// tasks are cancelled out of the overflow queue instead.
+			if m.Kill(id) || m.CancelQueued(id) {
 				killed = append(killed, id)
 			}
 		}

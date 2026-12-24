@@ -6,6 +6,7 @@ package subagents
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -31,9 +32,70 @@ type HostSpec struct {
 	MaxConcurrent int    `json:"maxConcurrent,omitempty"` // defaults to DefaultHostMaxConcurrent
 }
 
-// RoleOverride customizes model and thinking level for a specific role in settings.json.
+// Capacity modes for a capacity-gate route. Hard routes enforce lease, queue,
+// and cap; none routes (cloud/API providers) launch instantly with no lease.
+const (
+	CapacityHard = "hard"
+	CapacityNone = "none"
+)
+
+// RouteSpec couples a provider, model, execution target, and capacity policy
+// into one unit. It replaces the independent host/model selection when the
+// capacity gate is enabled.
+type RouteSpec struct {
+	Name          string `json:"name"`
+	Provider      string `json:"provider,omitempty"` // defaults to Name
+	Model         string `json:"model,omitempty"`    // "", "inherit", tier, or provider/id
+	Target        string `json:"target,omitempty"`   // "local", SSH target, or "api"; defaults to Name
+	MaxConcurrent int    `json:"maxConcurrent,omitempty"`
+	CapacityMode  string `json:"capacityMode,omitempty"` // "hard" (default) or "none"
+}
+
+// IsHard reports whether the route enforces lease, queue, and cap.
+func (r RouteSpec) IsHard() bool {
+	return !strings.EqualFold(strings.TrimSpace(r.CapacityMode), CapacityNone)
+}
+
+// CapacityGateConfig holds the capacity-gate settings under
+// "subagents.capacityGate" in settings.json. When Enabled is false, the gate
+// is off and hosts/roles/tiers keep their existing meaning.
+type CapacityGateConfig struct {
+	Enabled          bool        `json:"enabled,omitempty"`
+	SharedLedgerPath string      `json:"sharedLedgerPath,omitempty"`
+	LeadRoute        string      `json:"leadRoute,omitempty"` // route name reserved for the lead agent
+	LeadSubagentMax  int         `json:"leadSubagentMax,omitempty"`
+	// Strategy picks the worker-selection objective: "round-robin"
+	// (default; fewest active leases, keeping routes within one count of
+	// each other), "utilization" (lowest active/maxConcurrent), or
+	// "most-free" (legacy largest absolute free count). All strategies
+	// respect per-route caps; a full route is skipped.
+	Strategy string      `json:"strategy,omitempty"`
+	Routes   []RouteSpec `json:"routes,omitempty"`
+}
+
+// StrategyOrDefault returns the configured selection strategy, or
+// "round-robin" when unset.
+func (g CapacityGateConfig) StrategyOrDefault() string {
+	switch strings.ToLower(strings.TrimSpace(g.Strategy)) {
+	case "most-free", "utilization":
+		return strings.ToLower(strings.TrimSpace(g.Strategy))
+	default:
+		return "round-robin"
+	}
+}
+
+// LeadSubagentMaxOrDefault returns the configured lead subagent cap, or 1.
+func (g CapacityGateConfig) LeadSubagentMaxOrDefault() int {
+	if g.LeadSubagentMax <= 0 {
+		return 1
+	}
+	return g.LeadSubagentMax
+}
+
+// RoleOverride customizes model, route, and thinking level for a specific role in settings.json.
 type RoleOverride struct {
 	Model         string `json:"model,omitempty"`
+	Route         string `json:"route,omitempty"` // capacity-gate route name; takes precedence over Model when the gate is on
 	ThinkingLevel string `json:"thinkingLevel,omitempty"`
 }
 
@@ -47,6 +109,8 @@ type Config struct {
 	Roles      map[string]RoleOverride `json:"roles,omitempty"`
 	// µPi: optional pool of named execution hosts (local or SSH) with per-host concurrency limits.
 	Hosts []HostSpec `json:"hosts,omitempty"`
+	// CapacityGate enables the capacity gate and its route table. Ignored when disabled.
+	CapacityGate CapacityGateConfig `json:"capacityGate,omitempty"`
 }
 
 // CacheReuseEnabled reports whether subagent prompt-cache reuse is enabled in settings (defaults to true).
@@ -125,7 +189,72 @@ func LoadConfig(sm *coding.SettingsManager) Config {
 			MaxConcurrent: maxConc,
 		})
 	}
+	cfg.CapacityGate = normalizeCapacityGate(parsed.CapacityGate)
 	return cfg
+}
+
+// normalizeCapacityGate trims and defaults route fields. Empty capacityMode
+// means hard; empty provider/target fall back to the route name, mirroring
+// the hosts normalization above.
+func normalizeCapacityGate(g CapacityGateConfig) CapacityGateConfig {
+	g.SharedLedgerPath = strings.TrimSpace(g.SharedLedgerPath)
+	g.LeadRoute = strings.TrimSpace(g.LeadRoute)
+	normalized := make([]RouteSpec, 0, len(g.Routes))
+	for _, r := range g.Routes {
+		name := strings.TrimSpace(r.Name)
+		if name == "" {
+			continue
+		}
+		provider := strings.TrimSpace(r.Provider)
+		if provider == "" {
+			provider = name
+		}
+		target := strings.TrimSpace(r.Target)
+		if target == "" {
+			target = name
+		}
+		mode := strings.ToLower(strings.TrimSpace(r.CapacityMode))
+		if mode == "" {
+			mode = CapacityHard
+		}
+		maxConc := r.MaxConcurrent
+		if mode != CapacityNone && maxConc <= 0 {
+			maxConc = DefaultHostMaxConcurrent
+		}
+		normalized = append(normalized, RouteSpec{
+			Name:          name,
+			Provider:      provider,
+			Model:         strings.TrimSpace(r.Model),
+			Target:        target,
+			MaxConcurrent: maxConc,
+			CapacityMode:  mode,
+		})
+	}
+	g.Routes = normalized
+	return g
+}
+
+// EffectiveRoutes returns the explicit capacity-gate routes when configured,
+// otherwise hard routes derived from the legacy hosts pool (local targets,
+// host maxConcurrent). Returns nil when there is nothing to route through.
+func (c Config) EffectiveRoutes() []RouteSpec {
+	if len(c.CapacityGate.Routes) > 0 {
+		return c.CapacityGate.Routes
+	}
+	if len(c.Hosts) == 0 {
+		return nil
+	}
+	routes := make([]RouteSpec, 0, len(c.Hosts))
+	for _, h := range c.Hosts {
+		routes = append(routes, RouteSpec{
+			Name:          h.Name,
+			Provider:      h.Name,
+			Target:        h.Target,
+			MaxConcurrent: h.MaxConcurrent,
+			CapacityMode:  CapacityHard,
+		})
+	}
+	return routes
 }
 
 // RoleSpec defines one built-in, file-defined, or dynamically defined subagent type.
@@ -461,6 +590,62 @@ func ResolveModel(runtime *coding.ModelRuntime, cfg Config, roleName, requested 
 		}
 	}
 	return parentModel
+}
+
+// resolveGateModel selects a model strictly bound to a capacity-gate route's
+// provider. Candidate precedence mirrors ResolveModel (explicit request, role
+// override, role default, then the route's model), but a bare model ID is
+// pinned to route.Provider and a "provider/id" candidate must name
+// route.Provider. Unlike ResolveModel there is no substring or exact-ID
+// search across providers and no silent parent fallback: an unresolvable or
+// wrong-provider candidate is an error, so a lease on one route can never run
+// another route's model.
+func resolveGateModel(runtime *coding.ModelRuntime, cfg Config, roleName, requested, roleDefault string, route RouteSpec, parentModel *ai.Model) (*ai.Model, error) {
+	candidate := strings.TrimSpace(requested)
+	if candidate == "" || strings.EqualFold(candidate, "inherit") {
+		if ov, ok := cfg.Roles[strings.ToLower(roleName)]; ok && ov.Model != "" && !strings.EqualFold(ov.Model, "inherit") {
+			candidate = ov.Model
+		} else if roleDefault != "" && !strings.EqualFold(roleDefault, "inherit") {
+			candidate = roleDefault
+		} else if strings.TrimSpace(route.Model) != "" && !strings.EqualFold(strings.TrimSpace(route.Model), "inherit") {
+			candidate = route.Model
+		}
+	}
+	inheritParent := func() (*ai.Model, error) {
+		if parentModel != nil && parentModel.ProviderID() == route.Provider {
+			return parentModel, nil
+		}
+		return nil, fmt.Errorf("capacity gate: model falls back to the parent, which is not on route %q provider %q", route.Name, route.Provider)
+	}
+	if candidate == "" || strings.EqualFold(candidate, "inherit") {
+		return inheritParent()
+	}
+	if mapped, ok := cfg.Tiers[strings.ToLower(candidate)]; ok {
+		if mapped == "" || strings.EqualFold(mapped, "inherit") {
+			return inheritParent()
+		}
+		candidate = mapped
+	} else if lower := strings.ToLower(candidate); lower == "fast" || lower == "balanced" || lower == "strong" {
+		return inheritParent()
+	}
+	provider, id := route.Provider, candidate
+	if prov, rest, ok := strings.Cut(candidate, "/"); ok {
+		provider, id = strings.TrimSpace(prov), strings.TrimSpace(rest)
+	}
+	if provider != route.Provider {
+		return nil, fmt.Errorf("capacity gate: model %q is on provider %q, but route %q requires %q", candidate, provider, route.Name, route.Provider)
+	}
+	// The parent model itself, when it is exactly this provider/id, needs
+	// no registry lookup.
+	if parentModel != nil && parentModel.ProviderID() == provider && parentModel.ID == id {
+		return parentModel, nil
+	}
+	if runtime != nil && runtime.HasConfiguredAuth(provider) {
+		if m := runtime.GetModel(provider, id); m != nil {
+			return m, nil
+		}
+	}
+	return nil, fmt.Errorf("capacity gate: model %q is not available on provider %q (route %q)", candidate, provider, route.Name)
 }
 
 // ResolveThinkingLevel selects and clamps the thinking level for a subagent.

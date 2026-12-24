@@ -23,6 +23,10 @@ type HostStatus struct {
 	MaxConcurrent int    `json:"maxConcurrent"`
 	Free          int    `json:"free"` // -1 when MaxConcurrent <= 0 (unbounded)
 	Available     bool   `json:"available"`
+	// Queued counts capacity-gate tasks waiting on this route: pinned
+	// tasks for the route, provider-filtered tasks for any route serving
+	// the provider, and unpinned pool tasks (waiting on any worker).
+	Queued int `json:"queued,omitempty"`
 }
 
 // MigrateSpec describes a compact-and-move request for an existing subagent session.
@@ -171,12 +175,17 @@ func hostFreeAndAvailable(active, maxConcurrent int) (free int, available bool) 
 }
 
 // Hosts returns live capacity and availability for every configured host in
-// subagents.hosts (plus "local" and any ad-hoc active remote hosts).
+// subagents.hosts (plus "local" and any ad-hoc active remote hosts). When the
+// capacity gate is enabled, routes are reported from gate state instead, with
+// the lead route's effective cap min(maxConcurrent, leadSubagentMax).
 func (m *Manager) Hosts() []HostStatus {
 	if m == nil {
 		return nil
 	}
 	cfg := m.Config()
+	if cfg.CapacityGate.Enabled {
+		return m.gateHosts(cfg)
+	}
 	m.mu.Lock()
 	counts := m.activeHostCountsLocked()
 	m.mu.Unlock()
@@ -228,6 +237,56 @@ func (m *Manager) Hosts() []HostStatus {
 			MaxConcurrent: cfg.MaxConcurrent,
 			Free:          free,
 			Available:     available,
+		})
+	}
+	return out
+}
+
+// gateHosts reports capacity from the gate: active counts are lease counts,
+// and the lead route's cap is the stricter of maxConcurrent and
+// leadSubagentMax. Uncapped routes report Free -1 / Available true.
+func (m *Manager) gateHosts(cfg Config) []HostStatus {
+	gate := m.ensureGate()
+	if gate == nil {
+		return nil
+	}
+	m.mu.Lock()
+	queued := append([]queuedTask(nil), m.queued...)
+	m.mu.Unlock()
+	countQueued := func(r RouteSpec) int {
+		n := 0
+		for _, q := range queued {
+			switch {
+			case q.WaitFor == "":
+				// Unpinned pool task: waiting on any worker route.
+				if r.IsHard() && r.Name != gate.leadRoute {
+					n++
+				}
+			case q.WaitFor == r.Name || q.WaitFor == r.Provider:
+				n++
+			}
+		}
+		return n
+	}
+	out := make([]HostStatus, 0, len(cfg.EffectiveRoutes()))
+	for _, r := range cfg.EffectiveRoutes() {
+		if !r.IsHard() {
+			out = append(out, HostStatus{
+				Name: r.Name, Target: r.Target, Active: 0,
+				MaxConcurrent: 0, Free: -1, Available: true,
+			})
+			continue
+		}
+		cap := r.MaxConcurrent
+		if r.Name == gate.leadRoute && gate.leadSubagentMax > 0 && gate.leadSubagentMax < cap {
+			cap = gate.leadSubagentMax
+		}
+		active := gate.Active(r.Name)
+		free, available := hostFreeAndAvailable(active, cap)
+		out = append(out, HostStatus{
+			Name: r.Name, Target: r.Target, Active: active,
+			MaxConcurrent: cap, Free: free, Available: available,
+			Queued: countQueued(r),
 		})
 	}
 	return out
