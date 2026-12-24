@@ -224,6 +224,26 @@ func TestGateBulkPlacementNeverUsesLeadRoute(t *testing.T) {
 	}
 }
 
+// Single-route setups: when the only route is also the lead route, bulk
+// placement falls back to it instead of failing with no candidates.
+func TestGateSingleRouteLeadFallback(t *testing.T) {
+	g := NewGate(gateCfg([]RouteSpec{
+		hardRoute("solo", 20),
+	}, "solo", 1, 20))
+	for i := 0; i < 3; i++ {
+		lease, err := g.AcquireWorker("r", i, "")
+		if err != nil {
+			t.Fatalf("single-route acquire %d: %v", i, err)
+		}
+		if lease.RouteName != "solo" {
+			t.Fatalf("route = %s, want solo", lease.RouteName)
+		}
+	}
+	if g.Active("solo") != 3 {
+		t.Fatalf("active = %d, want 3", g.Active("solo"))
+	}
+}
+
 func TestGateNoCapacityWhenAllFull(t *testing.T) {
 	g := NewGate(gateCfg([]RouteSpec{hardRoute("only", 2)}, "", 1, 20))
 	for i := 0; i < 2; i++ {

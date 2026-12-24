@@ -68,13 +68,19 @@ func NewGate(cfg Config) *Gate {
 
 // workerRoutes returns hard routes excluding the lead route, in configured
 // order. The lead route is reserved and never participates in worker
-// selection.
+// selection. Single-route setups (one machine, no separate worker pool)
+// fall back to all hard routes: excluding the lead would leave bulk
+// placement with no candidates at all, and a user with one engine has
+// opted out of lead protection by having nowhere else to send work.
 func (g *Gate) workerRoutes() []RouteSpec {
 	out := make([]RouteSpec, 0, len(g.routes))
 	for _, r := range g.routes {
 		if r.Name != g.leadRoute {
 			out = append(out, r)
 		}
+	}
+	if len(out) == 0 && len(g.routes) > 0 {
+		return g.routes
 	}
 	return out
 }
@@ -100,7 +106,8 @@ func (g *Gate) Route(name string) (RouteSpec, bool) {
 // ErrNoCapacity when every eligible route is full or the global cap is
 // reached; a plain error when no worker route serves the provider at all.
 // The lead route is never a candidate (named rule: bulk placement excludes
-// leadRoute; only an explicit pin may use it).
+// leadRoute; only an explicit pin may use it) — except in single-route
+// setups, where excluding it would leave no candidates at all.
 func (g *Gate) AcquireWorker(runID string, attempt int, provider string) (*Lease, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
