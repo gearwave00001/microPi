@@ -1856,6 +1856,9 @@ type SettingsManager struct {
 	extensionEncoding atomic.Pointer[extensionSettingsEncoding]
 	// changeObservers run after each change of merged, with sm.mu held for writing.
 	changeObservers changeobservers.Observers
+	// runtimeMaxContextTokens is a non-persistent launch override (--max-context-tokens / MICROPI_MAX_CONTEXT_TOKENS).
+	// When non-nil, overrides global, project, and modelOverrides compaction caps without touching settings.json.
+	runtimeMaxContextTokens *int
 	// globalObject and projectObject are the settings layers as Pi's SettingsManager holds them: the migrated file object, which a setter
 	// changes in place. mergedObject is their deepMergeSettings with each applied override (settings-manager.ts:195-212). Only their member
 	// order is read: the extension settings encoding lists the members of merged in it, as Pi's getSettings() clone of this.settings does.
@@ -2316,10 +2319,26 @@ func (sm *SettingsManager) GetCompactionSettings(model ...*ai.Model) (Compaction
 // GetCompactionMaxContextTokens resolves compaction.maxContextTokens for the optional model: the cap of the compaction threshold, 0
 // for none. µPi (710e4993): it is part of settings-manager.ts getCompactionSettings there; a getter of its own here keeps
 // GetCompactionSettings Pi's shape.
+// SetRuntimeMaxContextTokens sets a non-persistent launch-time compaction cap
+// (from --max-context-tokens or MICROPI_MAX_CONTEXT_TOKENS) without touching settings.json.
+// 0 disables the cap (uses the model's full context window).
+func (sm *SettingsManager) SetRuntimeMaxContextTokens(tokens int) {
+	if tokens < 0 {
+		tokens = 0
+	}
+	sm.mu.Lock()
+	v := tokens
+	sm.runtimeMaxContextTokens = &v
+	sm.mu.Unlock()
+}
+
 func (sm *SettingsManager) GetCompactionMaxContextTokens(model ...*ai.Model) (int, error) {
 	provider, id := compactionModelKey(model)
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
+	if sm.runtimeMaxContextTokens != nil {
+		return *sm.runtimeMaxContextTokens, nil
+	}
 	return getCompactionMaxContextTokens(sm.merged.Compaction, provider, id)
 }
 
@@ -2329,6 +2348,9 @@ func (sm *SettingsManager) GetCompactionMaxContextPercent(model ...*ai.Model) (i
 	provider, id := compactionModelKey(model)
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
+	if sm.runtimeMaxContextTokens != nil {
+		return 0, nil
+	}
 	return getCompactionMaxContextPercent(sm.merged.Compaction, provider, id)
 }
 
@@ -3388,6 +3410,26 @@ func (sm *SettingsManager) SetCompactionMaxContextTokens(tokens int) error {
 		v := float64(tokens)
 		s.Compaction.MaxContextTokens = &v
 		s.Compaction.DisableMaxContextCap = nil
+	})
+}
+
+// SetCompactionMaxContextPercent sets compaction.maxContextPercent in global settings.
+// 0 clears the percentage setting; 1..100 sets the auto-compaction threshold as a percentage of the model window.
+func (sm *SettingsManager) SetCompactionMaxContextPercent(percent int) error {
+	if percent < 0 || percent > 100 {
+		return fmt.Errorf("invalid compaction.maxContextPercent setting: %d. Expected 0 (off) or an integer from 1 to 100.", percent)
+	}
+	return sm.UpdateGlobal(func(s *Settings) {
+		if s.Compaction == nil {
+			s.Compaction = &CompactionSettingsJSON{}
+		}
+		delete(s.Compaction.extra, "maxContextPercent")
+		if percent == 0 {
+			s.Compaction.MaxContextPercent = nil
+			return
+		}
+		v := float64(percent)
+		s.Compaction.MaxContextPercent = &v
 	})
 }
 

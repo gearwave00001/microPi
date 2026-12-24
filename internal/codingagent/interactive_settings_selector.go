@@ -5,7 +5,12 @@ import (
 )
 
 // runModalSettingsSelector shows the settings selector in the editor slot and blocks until its onCancel callback calls done. Each change runs its callback while the list stays open with its selection and search, as upstream SettingsList's onChange does (settings-list.ts:264-291). Mirrors upstream showSelector (interactive-mode.ts:3655-3666).
+// In µPi mode (`MicroPiUI`), opens the OMP-inspired fullscreen categorized settings menu instead.
 func (m *InteractiveMode) runModalSettingsSelector(build func(done func()) *SettingsSelectorComponent) {
+	if m.opts.MicroPiUI && m.tuiInst != nil && m.opts.SettingsManager != nil {
+		m.runUpiFullscreenSettings()
+		return
+	}
 	finished := false
 	selector := build(func() { finished = true })
 	list := selector.GetSettingsList()

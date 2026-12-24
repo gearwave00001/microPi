@@ -18,7 +18,7 @@ import (
 
 const (
 	// DefaultMaxConcurrent caps concurrently running subagents per root session.
-	DefaultMaxConcurrent = 6
+	DefaultMaxConcurrent = 8
 	// DefaultMaxDepth caps nested subagent depth (root=0 -> sentinel/orch=1 -> worker=2 -> helper=3).
 	DefaultMaxDepth = 3
 	// DefaultHostMaxConcurrent caps concurrently running subagents on a configured host when omitted.

@@ -260,6 +260,36 @@
       "package": "workflows",
       "signature": "clampHydraPeersU32(requested, minPeers, maxPeers, defaultPeers uint32) uint32",
       "expect": "choose(requested < minPeers, defaultPeers, choose(requested > maxPeers, maxPeers, requested))"
+    },
+    {
+      "file": "coding/chatrecallext/bounds.go",
+      "package": "chatrecallext",
+      "signature": "clampSearchLimitU32(requested uint32) uint32",
+      "expect": "choose(requested == 0, 8, min(20, requested))"
+    },
+    {
+      "file": "coding/chatrecallext/bounds.go",
+      "package": "chatrecallext",
+      "signature": "clampNeighborCountU32(requested uint32) uint32",
+      "expect": "min(5, requested)"
+    },
+    {
+      "file": "coding/chatrecallext/bounds.go",
+      "package": "chatrecallext",
+      "signature": "clampReadMaxCharsU32(requested uint32) uint32",
+      "expect": "min(16000, max(500, choose(requested == 0, 6000, requested)))"
+    },
+    {
+      "file": "coding/chatrecallext/bounds.go",
+      "package": "chatrecallext",
+      "signature": "targetReadBudgetU32(clampedTotal, targetLen uint32) uint32",
+      "expect": "min(clampedTotal, max(targetLen, clampedTotal / 2))"
+    },
+    {
+      "file": "coding/chatrecallext/bounds.go",
+      "package": "chatrecallext",
+      "signature": "neighborReadBudgetU32(clampedTotal, targetAlloc uint32) uint32",
+      "expect": "choose(targetAlloc >= clampedTotal, 0, clampedTotal - targetAlloc)"
     }
   ]
 }

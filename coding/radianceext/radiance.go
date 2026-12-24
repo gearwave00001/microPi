@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding/extension"
+	"github.com/MichaelKinsy/PiG/internal/codingagent"
 )
 
 const (
@@ -155,6 +157,20 @@ func autoDiscoverEnabled() bool {
 	switch strings.ToLower(strings.TrimSpace(os.Getenv(envAutoDiscover))) {
 	case "0", "false", "off", "no":
 		return false
+	}
+	agentDir, err := codingagent.ResolveAgentDir()
+	if err != nil || agentDir == "" {
+		agentDir = codingagent.DefaultAgentDir()
+	}
+	if raw, err := os.ReadFile(filepath.Join(agentDir, "settings.json")); err == nil {
+		var cfg struct {
+			Radiance struct {
+				AutoDiscover *bool `json:"autoDiscover"`
+			} `json:"radiance"`
+		}
+		if json.Unmarshal(raw, &cfg) == nil && cfg.Radiance.AutoDiscover != nil && !*cfg.Radiance.AutoDiscover {
+			return false
+		}
 	}
 	return true
 }

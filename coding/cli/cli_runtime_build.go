@@ -657,11 +657,37 @@ func (b *cliRuntimeBuilder) buildSession(ctx context.Context, build *cliBuild, i
 	build.DefaultToolModifiers = selection.modifiers
 	build.NoTools = selection.noTools
 	maxTokens, maxTokensDiag := resolveMaxTokens(flags)
+	if maxTokens == 0 && !flags.maxTokensSet && os.Getenv("MICROPI_MAX_TOKENS") == "" && services != nil && services.SettingsManager() != nil {
+		maxTokens = services.SettingsManager().GetDefaultMaxTokens()
+	}
 	build.MaxTokens = maxTokens
 	if maxTokensDiag != nil {
 		build.StartupDiagnostics = append(build.StartupDiagnostics, *maxTokensDiag)
 	}
+	if maxCtx, hasMaxCtx, maxCtxDiag := resolveMaxContextTokens(flags); maxCtxDiag != nil {
+		build.StartupDiagnostics = append(build.StartupDiagnostics, *maxCtxDiag)
+	} else if hasMaxCtx && services != nil && services.SettingsManager() != nil {
+		services.SettingsManager().SetRuntimeMaxContextTokens(maxCtx)
+	}
 	return b.loadPromptResources(build, agentToolNames, maps.Clone(build.SourceInfo))
+}
+
+func resolveMaxContextTokens(flags Args) (int, bool, *codingagent.AgentSessionRuntimeDiagnostic) {
+	if flags.maxContextTokensSet {
+		return flags.MaxContextTokens, true, nil
+	}
+	raw := os.Getenv("MICROPI_MAX_CONTEXT_TOKENS")
+	if raw == "" {
+		return 0, false, nil
+	}
+	limit, err := coding.ParseTokenBudget(raw)
+	if err != nil {
+		return 0, false, &codingagent.AgentSessionRuntimeDiagnostic{
+			Type:    "error",
+			Message: fmt.Sprintf("Invalid MICROPI_MAX_CONTEXT_TOKENS value %q: %v. Expected non-negative integer or k/m suffix (e.g. 64k, 128000, 200k; 0 disables cap).", raw, err),
+		}
+	}
+	return limit, true, nil
 }
 
 func resolveMaxTokens(flags Args) (int, *codingagent.AgentSessionRuntimeDiagnostic) {

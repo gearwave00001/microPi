@@ -39,7 +39,11 @@ type UpiLiveHUD struct {
 }
 
 func newUpiLiveHUD(m *InteractiveMode) *UpiLiveHUD {
-	return &UpiLiveHUD{m: m, expanded: true}
+	expanded := true
+	if m != nil && m.opts.SettingsManager != nil {
+		expanded = m.opts.SettingsManager.GetLiveActivityExpanded()
+	}
+	return &UpiLiveHUD{m: m, expanded: expanded}
 }
 
 func (h *UpiLiveHUD) Invalidate() {}

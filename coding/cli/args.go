@@ -97,6 +97,9 @@ type Args struct {
 	// MaxTokens is an opt-in session token budget cap (0 = disabled/unlimited).
 	MaxTokens    int
 	maxTokensSet bool
+	// MaxContextTokens is a non-persistent launch override for the auto-compaction context cap (0 = no cap).
+	MaxContextTokens    int
+	maxContextTokensSet bool
 	// ListModels prints available models and exits. Optional search pattern.
 	// Mirrors upstream --list-models (args.ts:147).
 	ListModels    string
@@ -318,6 +321,26 @@ func parseArgs(args []string) Args {
 			} else {
 				flags.MaxTokens = limit
 				flags.maxTokensSet = true
+			}
+		case arg == "--max-context-tokens":
+			if i+1 >= len(args) {
+				flags.Diagnostics = append(flags.Diagnostics, argDiagnostic{Type: "error", Message: "--max-context-tokens requires a value (e.g. 64k, 128000, 200k; 0 disables cap)"})
+			} else {
+				i++
+				if limit, err := coding.ParseTokenBudget(args[i]); err != nil {
+					flags.Diagnostics = append(flags.Diagnostics, argDiagnostic{Type: "error", Message: fmt.Sprintf("Invalid --max-context-tokens value %q: %v. Expected non-negative integer or k/m suffix (e.g. 64k, 128000, 200k; 0 disables cap).", args[i], err)})
+				} else {
+					flags.MaxContextTokens = limit
+					flags.maxContextTokensSet = true
+				}
+			}
+		case strings.HasPrefix(arg, "--max-context-tokens="):
+			raw := strings.TrimPrefix(arg, "--max-context-tokens=")
+			if limit, err := coding.ParseTokenBudget(raw); err != nil {
+				flags.Diagnostics = append(flags.Diagnostics, argDiagnostic{Type: "error", Message: fmt.Sprintf("Invalid --max-context-tokens value %q: %v. Expected non-negative integer or k/m suffix (e.g. 64k, 128000, 200k; 0 disables cap).", raw, err)})
+			} else {
+				flags.MaxContextTokens = limit
+				flags.maxContextTokensSet = true
 			}
 		case arg == "--session" && i+1 < len(args):
 			i++
@@ -602,7 +625,8 @@ func microPiHelp(text string) string {
 	if !strings.Contains(out, "--remote ") {
 		out = strings.Replace(out, "\nExamples:\n", "\nµPi Options:\n"+remoteOpt+"\nExamples:\n", 1)
 	}
-	const maxTokensOpt = "  --max-tokens <N>                 Opt-in session token budget cap (e.g. 4M, 500k, 4_000_000; default: 0/unlimited)\n"
+	const maxTokensOpt = "  --max-tokens <N>                 Opt-in session token budget cap (e.g. 4M, 500k, 4_000_000; default: 0/unlimited)\n" +
+		"  --max-context-tokens <N>         Per-run auto-compaction context cap without editing settings.json (e.g. 64k, 200k; 0 disables cap)\n"
 	if !strings.Contains(out, "--max-tokens ") {
 		out = strings.Replace(out, remoteOpt, remoteOpt+maxTokensOpt, 1)
 	}
@@ -612,6 +636,7 @@ func microPiHelp(text string) string {
 		"  PI_DOCSEARCH                     - Set to off/0/false to disable project docsearch indexing\n" +
 		"  PI_REMOTE                        - Initial SSH remote target (<host>[:<folder>])\n" +
 		"  MICROPI_MAX_TOKENS               - Opt-in session token budget cap (same format as --max-tokens; default: 0/unlimited)\n" +
+		"  MICROPI_MAX_CONTEXT_TOKENS       - Per-run auto-compaction context cap (same format as --max-context-tokens)\n" +
 		"  MICROPI_USE_PI_DIRS              - Set to 1 to read legacy ~/.pi directories\n"
 	if !strings.Contains(out, "PI_CHECKS") {
 		out = strings.Replace(out, "  MICROPI_CODING_AGENT_DIR         - Config directory (default: ~/.micropi/agent)\n",

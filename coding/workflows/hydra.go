@@ -117,9 +117,16 @@ func (c *Controller) hydraContextMessage() string {
 }
 
 func parseHydraArgs(args string) (peers int, topic string) {
+	return parseHydraArgsWithDefault(args, defaultHydraPeers)
+}
+
+func parseHydraArgsWithDefault(args string, fallbackPeers int) (peers int, topic string) {
+	if !isValidHydraPeerCountU32(clampIntToUint32(fallbackPeers), minHydraPeers, maxHydraPeers) {
+		fallbackPeers = defaultHydraPeers
+	}
 	trimmed := strings.TrimSpace(args)
 	if trimmed == "" {
-		return defaultHydraPeers, ""
+		return fallbackPeers, ""
 	}
 	first := trimmed
 	rest := ""
@@ -135,7 +142,7 @@ func parseHydraArgs(args string) (peers int, topic string) {
 		}
 		return int(n), ""
 	}
-	return defaultHydraPeers, trimmed
+	return fallbackPeers, trimmed
 }
 
 func registerHydraCommand(pi extension.API) {
@@ -176,7 +183,7 @@ func registerHydraCommand(pi extension.API) {
 				return nil
 			}
 
-			peers, topic := parseHydraArgs(trimmed)
+			peers, topic := parseHydraArgsWithDefault(trimmed, ctrl.config().Hydra.DefaultPeers)
 			if topic == "" {
 				if ui != nil {
 					ui.Notify("Usage: /hydra [2-8] <research question> (e.g. /hydra 3 Compare solid-state battery pilots in Europe)", "info")

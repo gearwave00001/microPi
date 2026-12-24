@@ -229,7 +229,7 @@ func getCompactionMaxContextTokens(settings *CompactionSettingsJSON, provider, i
 		return int(*explicit), nil
 	case settings.DisableMaxContextCap != nil && *settings.DisableMaxContextCap:
 		return 0, nil
-	case settings.MaxContextPercent != nil || settings.extra["maxContextPercent"] != nil:
+	case explicitCompactionMaxContextPercent(settings, provider, id):
 		return 0, nil
 	case explicitCompactionReserve(settings, provider, id):
 		return 0, nil
@@ -254,6 +254,26 @@ func getCompactionMaxContextPercent(settings *CompactionSettingsJSON, provider, 
 		return 0, fmt.Errorf("Invalid compaction.maxContextPercent setting: %s. Expected an integer from 1 to 100.", compactionNumberText(*explicit))
 	}
 	return int(*explicit), nil
+}
+
+// explicitCompactionMaxContextPercent reports whether maxContextPercent is set for the model,
+// in its override or the ordinary setting (ignoring JSON null).
+func explicitCompactionMaxContextPercent(settings *CompactionSettingsJSON, provider, id string) bool {
+	if settings.MaxContextPercent != nil {
+		return true
+	}
+	if raw := settings.extra["maxContextPercent"]; len(raw) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+		return true
+	}
+	if provider == "" && id == "" {
+		return false
+	}
+	entry, ok := settings.ModelOverrides[provider+"/"+id]
+	if !ok || entry.invalidEntry != nil {
+		return false
+	}
+	raw := entry.extra["maxContextPercent"]
+	return len(raw) > 0 && !bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
 }
 
 // explicitCompactionReserve reports whether reserveTokens is set for the model, in its override or the ordinary setting, valid or not.

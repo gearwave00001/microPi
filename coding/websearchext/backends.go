@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding/extension"
+	"github.com/MichaelKinsy/PiG/internal/codingagent"
 	"golang.org/x/net/html"
 )
 
@@ -38,7 +40,27 @@ var fetchToolParamsSchema = json.RawMessage(`{"type":"object","properties":{"url
 // IsDisabled reports whether MICROPI_WEB_SEARCH explicitly disables web search.
 func IsDisabled() bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv(DisableEnvVar)))
-	return v == "0" || v == "false" || v == "off"
+	if v == "0" || v == "false" || v == "off" {
+		return true
+	}
+	if v == "1" || v == "true" || v == "on" {
+		return false
+	}
+	agentDir, err := codingagent.ResolveAgentDir()
+	if err != nil || agentDir == "" {
+		agentDir = codingagent.DefaultAgentDir()
+	}
+	if raw, err := os.ReadFile(filepath.Join(agentDir, "settings.json")); err == nil {
+		var cfg struct {
+			WebSearch struct {
+				Enabled *bool `json:"enabled"`
+			} `json:"webSearch"`
+		}
+		if json.Unmarshal(raw, &cfg) == nil && cfg.WebSearch.Enabled != nil && !*cfg.WebSearch.Enabled {
+			return true
+		}
+	}
+	return false
 }
 
 // ActiveBackendName returns a human-readable label of the search backend that will be used.

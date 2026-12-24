@@ -863,3 +863,29 @@ Fixtures pin the four behavioral claims through the real Lean model functions
 (sub8 woken, bg2 terminal), Bug A (UserInput wakes a parked root wait), Bug B
 (addressed hub message wakes + claimable entry), and the F5 block (root claim
 blocked while a scoped waiter is parked).
+
+---
+
+## Chat Recall (`formal/ChatRecall.lean`, ADR 0001)
+
+Links the Lean 4 specification in [`formal/ChatRecall.lean`](./ChatRecall.lean) to the planned Go extension (`coding/chatrecallext/`, wired in `coding/create_agent_session.go`) and `gpi.json` arithmetic contracts.
+
+| Lean Symbol | Target Go File & Symbol (planned) | Seam / Atomicity Assumption |
+|---|---|---|
+| `State.activeBranch` | `extension.ReadonlySessionManager.GetBranch()` | Single snapshot slice taken at the start of `chat_search` / `chat_read`; never reads `GetEntries()` or sibling branches |
+| `State.firstKeptEntryId` | Latest `CompactionEntry.FirstKeptEntryID` on the `GetBranch()` snapshot | Derived from the same `GetBranch()` snapshot as `activeBranch` |
+| `State.edits` / `EditOverlay` | `ContextEditEntry` overlays on the `GetBranch()` snapshot (`coding/chatrecallext/record.go: buildRecallRecord`) | Latest `context_edit` per target ID wins; deletions are fail-closed and never resurrected by later replacements |
+| `isRecallableKind` | `coding/chatrecallext/record.go: classifyEntry` | Excludes `thinking` blocks, `chat_search`/`chat_read` own tool calls/results (`selfRecall`), non-displayable custom entries, and metadata entries |
+| `buildRecallRecord` | `coding/chatrecallext/record.go: buildRecallRecord` | Pure derivation over the single `GetBranch()` snapshot; tags entries strictly before `firstKeptEntryID` with `IsCompacted = true` |
+| `clampSearchLimit` | `coding/chatrecallext/bounds.go: clampSearchLimitU32` (also `gpi.json`) | Pure `uint32` clamp: `0 → 8`, `> 20 → 20` |
+| `clampNeighborCount` | `coding/chatrecallext/bounds.go: clampNeighborCountU32` (also `gpi.json`) | Pure `uint32` clamp: `> 5 → 5` |
+| `clampReadMaxChars` | `coding/chatrecallext/bounds.go: clampReadMaxCharsU32` (also `gpi.json`) | Pure `uint32` clamp: `0 → 6000`, `< 500 → 500`, `> 16000 → 16000` |
+| `allocateReadBudgets` | `coding/chatrecallext/bounds.go: allocateReadBudgetsU32` (also `gpi.json`) | Target entry always gets at least `maxChars / 2` (or full length if `≤ maxChars`), neighbors share only `maxChars - targetAlloc` |
+| `searchHits` | `coding/chatrecallext/search.go: searchRecallRecord` | Case-insensitive tokenization; exact-phrase + all-terms (AND) ranked first; partial-term (OR) fallback runs ONLY when zero AND hits exist; snippets capped at `240` runes |
+| `readWindow` | `coding/chatrecallext/read.go: readRecallWindow` | Fail-closed error (`not found`) when `id` is absent from the derived `RecallRecord` (off-branch, deleted, or excluded); `before`/`after` count only recallable entries |
+
+### Atomicity Assumptions (Chat Recall)
+1. **Single-Snapshot Consistency:** Production `chat_search` and `chat_read` MUST call `sessionManager.GetBranch()` once per tool invocation and compute `firstKeptEntryID`, `context_edit` overlays, and the `RecallRecord` strictly from that single snapshot (never mixing `GetBranch()` with a separate `GetEntry(id)` call that could observe a sibling branch or a concurrent mutation).
+2. **Session Isolation:** Each tool invocation resolves `sessionManager` exclusively from the caller's execution context (`ctx`), so main sessions and subagent sessions can never cross-read each other's logs.
+3. **Read-Only Purity:** Neither `chat_search` nor `chat_read` mutates `SessionManager`; both are safe in read-only modes (`/plan`, `/review`) and under concurrent tool execution.
+4. **Excluded (`tdd-only`) surface:** Snippet centering/ellipsis formatting, exact BM25/phrase tie-breaking weights, and prompt-hint wording are verified via unit tests rather than Lean proofs.

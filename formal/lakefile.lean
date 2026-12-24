@@ -22,6 +22,12 @@ lean_lib «HarnessInvariants» where
   srcDir := "."
   globs := #[.one `HarnessInvariants]
 
+/-- Lossless compaction / on-demand chat recall model and invariants. -/
+@[default_target]
+lean_lib «ChatRecall» where
+  srcDir := "."
+  globs := #[.one `ChatRecall]
+
 /-- Spec coverage registry consumed by the `spec-manifest` generator. -/
 lean_lib «Spec» where
   srcDir := "."

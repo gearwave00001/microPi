@@ -21,7 +21,7 @@ const (
 	// DefaultTeamworkMaxWorkers caps parallel worker subagents suggested to the orchestrator.
 	DefaultTeamworkMaxWorkers = 4
 	// DefaultSwarmMaxConcurrent caps simultaneously running worker units in /swarm.
-	DefaultSwarmMaxConcurrent = 6
+	DefaultSwarmMaxConcurrent = 8
 	// DefaultSwarmMaxRetries caps automatic retries for failed /swarm work units.
 	DefaultSwarmMaxRetries = 1
 )
@@ -104,6 +104,11 @@ type AutoresearchConfig struct {
 	MaxNudges int `json:"maxNudges,omitempty"`
 }
 
+// HydraConfig configures /hydra multi-agent research defaults.
+type HydraConfig struct {
+	DefaultPeers int `json:"defaultPeers,omitempty"`
+}
+
 // Config holds user/project settings under the top-level "workflows" key in settings.json.
 type Config struct {
 	Goal         GoalConfig         `json:"goal,omitempty"`
@@ -111,6 +116,7 @@ type Config struct {
 	Teamwork     TeamworkConfig     `json:"teamwork,omitempty"`
 	Swarm        SwarmConfig        `json:"swarm,omitempty"`
 	Deep         DeepConfig         `json:"deep,omitempty"`
+	Hydra        HydraConfig        `json:"hydra,omitempty"`
 }
 
 // DefaultConfig returns the default workflow settings.
@@ -193,6 +199,9 @@ func LoadConfig(sm *coding.SettingsManager) Config {
 	}
 	if parsed.Deep.CriticPass != nil {
 		cfg.Deep.CriticPass = parsed.Deep.CriticPass
+	}
+	if parsed.Hydra.DefaultPeers >= 2 && parsed.Hydra.DefaultPeers <= 8 {
+		cfg.Hydra.DefaultPeers = parsed.Hydra.DefaultPeers
 	}
 	return cfg
 }

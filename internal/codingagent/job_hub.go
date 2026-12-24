@@ -978,10 +978,14 @@ func (m *InteractiveMode) showJobHub() {
 		// Stock drawer takes ~55% of terminal height so root chat stays visible above.
 		return min(h, max(10, h*55/100))
 	}
+	autoGrid := m.opts.MicroPiUI
+	if autoGrid && m.opts.SettingsManager != nil && m.opts.SettingsManager.GetHubDefaultView() == "list" {
+		autoGrid = false
+	}
 	hub = NewJobHubComponent(m.opts.BackgroundJobs, JobHubOptions{
 		Rows:          hubHeight,
 		RequestRender: m.requestRender,
-		AutoGrid:      m.opts.MicroPiUI,
+		AutoGrid:      autoGrid,
 		OnClose: func() {
 			hub.Dispose()
 			if handle != nil {
