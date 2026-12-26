@@ -115,6 +115,7 @@ type Manager struct {
 	queueSeq       uint64 // queued-task IDs (queued-N)
 	batchSeq       uint64 // batch IDs (batch-N); separate so IDs stay contiguous
 	dispatching    bool
+	sharedPollOnce sync.Once // shared-mode queue promotion poll
 }
 
 type subagentInstance struct {
@@ -334,6 +335,39 @@ type queuedTask struct {
 }
 
 // ensureGate builds the capacity gate when enabled and returns it.
+// ensureGateShared builds the gate when enabled and, when a
+// sharedLedgerPath is configured, switches it to shared-authority mode.
+// It fails closed: a configured shared path that cannot be opened is an
+// error, never a silent fallback to per-root counting.
+func (m *Manager) ensureGateShared(cfg Config) error {
+	if m == nil {
+		return errors.New("subagent manager is not initialized")
+	}
+	if !cfg.CapacityGate.Enabled {
+		return nil
+	}
+	if strings.TrimSpace(cfg.CapacityGate.SharedLedgerPath) == "" {
+		m.mu.Lock()
+		if m.gate == nil {
+			m.gate = NewGate(cfg)
+		}
+		m.mu.Unlock()
+		return nil
+	}
+	l := m.ensureLedger()
+	if l == nil {
+		return errors.New("capacity gate: shared ledger unavailable (fail closed)")
+	}
+	m.mu.Lock()
+	if m.gate == nil {
+		m.gate = NewGate(cfg)
+	}
+	m.gate.EnableShared(l)
+	m.mu.Unlock()
+	m.startSharedQueuePoll()
+	return nil
+}
+
 func (m *Manager) ensureGate() *Gate {
 	if m == nil {
 		return nil
@@ -342,12 +376,37 @@ func (m *Manager) ensureGate() *Gate {
 	if !cfg.CapacityGate.Enabled {
 		return nil
 	}
+	// Display paths (Hosts) ignore fail-closed errors; the gate may be
+	// in-memory until a gated launch wires the shared ledger.
+	_ = m.ensureGateShared(cfg)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if m.gate == nil {
-		m.gate = NewGate(cfg)
-	}
 	return m.gate
+}
+
+// startSharedQueuePoll retries queue promotion on a timer in shared mode:
+// another root's release does not trigger this root's dispatchQueued, so
+// without the poll a queued task would wait until this root's own next
+// turn end. The poll only fires while the queue is non-empty.
+func (m *Manager) startSharedQueuePoll() {
+	m.sharedPollOnce.Do(func() {
+		go func() {
+			ticker := time.NewTicker(500 * time.Millisecond)
+			defer ticker.Stop()
+			for range ticker.C {
+				m.mu.Lock()
+				dead := m.disposed
+				pending := len(m.queued) > 0
+				m.mu.Unlock()
+				if dead {
+					return
+				}
+				if pending {
+					_ = m.dispatchQueued(context.Background())
+				}
+			}
+		}()
+	})
 }
 
 // ensureLedger opens the delegation ledger when the gate is enabled.
@@ -388,10 +447,18 @@ func (m *Manager) ensureLedger() *Ledger {
 }
 
 // recordDispatch persists batch/task/run/lease rows for a gated launch.
-// Called at registration, before the first turn starts.
+// Called at registration, before the first turn starts. In shared mode
+// the rows were created transactionally at acquire time; only link and
+// mark running here.
 func (m *Manager) recordDispatch(inst *subagentInstance, batchID string, lease *Lease) {
 	l := m.ensureLedger()
 	if l == nil || lease == nil {
+		return
+	}
+	if lease.RunID != "" {
+		_ = l.LinkRun(lease.RunID, inst.id, inst.transcriptPath)
+		_ = l.MarkRunState(lease.RunID, "running")
+		_ = l.SetTaskState(lease.TaskID, "running")
 		return
 	}
 	taskID := "task-" + inst.id
@@ -413,10 +480,13 @@ func (m *Manager) recordTurnEnd(inst *subagentInstance, lease *Lease, turnErr st
 	if turnErr != "" {
 		kind, state = "failed", "failed"
 	}
-	runID := "run-" + inst.id
+	runID, taskID := "run-"+inst.id, "task-"+inst.id
+	if lease.RunID != "" {
+		runID, taskID = lease.RunID, lease.TaskID
+	}
 	_ = l.RecordEvent(fmt.Sprintf("%s:%s:%d", runID, kind, time.Now().UnixNano()), runID, kind, "")
 	_ = l.MarkRunState(runID, state)
-	_ = l.SetTaskState("task-"+inst.id, state)
+	_ = l.SetTaskState(taskID, state)
 	_, _ = l.ReleaseLease(lease.ID, state)
 }
 
@@ -463,7 +533,10 @@ func (m *Manager) enqueueQueued(cfg Config, batchID string, spec InvokeSpec, par
 // Safe to call concurrently; a second caller returns immediately while a
 // dispatch is in progress.
 func (m *Manager) dispatchQueued(ctx context.Context) []InvokeResult {
-	if m == nil || m.gate == nil {
+	if m == nil {
+		return nil
+	}
+	if err := m.ensureGateShared(m.Config()); err != nil {
 		return nil
 	}
 	m.mu.Lock()
@@ -682,6 +755,9 @@ func (m *Manager) executeInvokeGated(ctx context.Context, parentID string, paren
 
 func (m *Manager) executeWaveGated(ctx context.Context, batchID string, prepared []InvokeSpec, wait bool) (extension.AgentToolResult, error) {
 	cfg := m.Config()
+	if err := m.ensureGateShared(cfg); err != nil {
+		return extension.AgentToolResult{}, err
+	}
 	type reserved struct {
 		spec  InvokeSpec
 		lease *Lease
@@ -1084,6 +1160,15 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 	// Atomically check disposal, resolve host capacity, and reserve global + per-host concurrency slots under m.mu.
 	// When the capacity gate is enabled, a gate lease replaces the legacy
 	// inFlight/hostInFlight reservation.
+	gated := cfg.CapacityGate.Enabled
+	if gated {
+		// Build (and, for sharedLedgerPath, wire the shared authority)
+		// before taking m.mu: ensureGateShared locks internally and
+		// fails closed when a configured shared ledger is unavailable.
+		if err := m.ensureGateShared(cfg); err != nil {
+			return InvokeResult{}, nil, err
+		}
+	}
 	m.mu.Lock()
 	if m.disposed {
 		m.mu.Unlock()
@@ -1093,11 +1178,7 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 	var hostKey string
 	var gateLease *Lease
 	var gateRoute RouteSpec
-	gated := cfg.CapacityGate.Enabled
 	if gated {
-		if m.gate == nil {
-			m.gate = NewGate(cfg)
-		}
 		if spec.gateLease != nil {
 			// Wave batches reserve leases up front; use the pre-acquired one.
 			gateLease = spec.gateLease

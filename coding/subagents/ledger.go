@@ -155,6 +155,90 @@ func (l *Ledger) RecordRun(id, taskID string, attempt int, subagentID, sessionPa
 	return err
 }
 
+// TryAcquireLease atomically reserves one slot on route in the shared
+// ledger: it reaps leases whose run already terminated, then checks the
+// route cap, the global cap, and (when leadCap > 0) the lead-subagent
+// cap against all roots' held leases, and inserts batch/task/run/lease
+// rows only if room remains. Returns (false, nil) when full; the caller
+// queues instead of falling back. This is the shared authority for
+// multi-main hosts: two roots can never both take the last slot.
+func (l *Ledger) TryAcquireLease(leaseID, runID, taskID, batchID, role, route string, cap, globalMax, leadCap int) (bool, error) {
+	tx, err := l.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	now := nowRFC3339()
+	// Reap leases left behind by a crash between turn end and release:
+	// a lease on a terminal run can never be legitimately held again.
+	if _, err := tx.Exec(`UPDATE leases SET released_at = ?, release_reason = 'run_terminal'
+		WHERE released_at = '' AND run_id IN (SELECT id FROM runs WHERE state IN ('completed','failed','cancelled','unknown'))`, now); err != nil {
+		return false, err
+	}
+	var routeActive, totalActive int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM leases WHERE released_at = '' AND route = ?`, route).Scan(&routeActive); err != nil {
+		return false, err
+	}
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM leases WHERE released_at = ''`).Scan(&totalActive); err != nil {
+		return false, err
+	}
+	if routeActive >= cap {
+		return false, nil
+	}
+	if leadCap > 0 && routeActive >= leadCap {
+		return false, nil
+	}
+	if globalMax > 0 && totalActive >= globalMax {
+		return false, nil
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO batches(id, submitter, wave, created_at) VALUES(?, '', 0, ?)`, batchID, now); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO tasks(id, batch_id, role, route, state, queue_pos, created_at, updated_at) VALUES(?, ?, ?, ?, 'pending', 0, ?, ?)`, taskID, batchID, role, route, now, now); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO runs(id, task_id, attempt, subagent_id, session_path, state) VALUES(?, ?, 1, '', '', 'pending')`, runID, taskID); err != nil {
+		return false, err
+	}
+	if _, err := tx.Exec(`INSERT INTO leases(id, run_id, route, acquired_at) VALUES(?, ?, ?, ?)`, leaseID, runID, route, now); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
+}
+
+// ActiveLeases counts held (unreleased) leases on one route across all roots.
+func (l *Ledger) ActiveLeases(route string) (int, error) {
+	var n int
+	err := l.db.QueryRow(`SELECT COUNT(*) FROM leases WHERE released_at = '' AND route = ?`, route).Scan(&n)
+	return n, err
+}
+
+// ActiveLeasesAll returns held-lease counts per route across all roots.
+func (l *Ledger) ActiveLeasesAll() (map[string]int, error) {
+	rows, err := l.db.Query(`SELECT route, COUNT(*) FROM leases WHERE released_at = '' GROUP BY route`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]int)
+	for rows.Next() {
+		var route string
+		var n int
+		if err := rows.Scan(&route, &n); err != nil {
+			return nil, err
+		}
+		out[route] = n
+	}
+	return out, rows.Err()
+}
+
+// LinkRun records the launched instance and transcript path on a
+// pre-registered (shared-acquire) run row.
+func (l *Ledger) LinkRun(runID, subagentID, sessionPath string) error {
+	_, err := l.db.Exec(`UPDATE runs SET subagent_id = ?, session_path = ? WHERE id = ?`, subagentID, sessionPath, runID)
+	return err
+}
+
 // RecordLease inserts a held lease row (idempotent on id).
 func (l *Ledger) RecordLease(id, runID, route string) error {
 	_, err := l.db.Exec(`INSERT OR IGNORE INTO leases(id, run_id, route, acquired_at) VALUES(?, ?, ?, ?)`,

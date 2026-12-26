@@ -244,6 +244,50 @@ func TestGateSingleRouteLeadFallback(t *testing.T) {
 	}
 }
 
+// Shared authority: two gates on one ledger count against one pool.
+// Gate A filling the route leaves no room for gate B, and B's Hosts
+// view sees A's leases.
+func TestGateSharedAuthorityAcrossRoots(t *testing.T) {
+	l, err := OpenLedger(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	mk := func() *Gate {
+		g := NewGate(gateCfg([]RouteSpec{
+			hardRoute("ws224", 2),
+		}, "", 1, 20))
+		g.EnableShared(l)
+		return g
+	}
+	a, b := mk(), mk()
+	for i := 0; i < 2; i++ {
+		if _, err := a.AcquireWorker("a", i, ""); err != nil {
+			t.Fatalf("gate A acquire %d: %v", i, err)
+		}
+	}
+	if _, err := b.AcquireWorker("b", 1, ""); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("gate B acquire err = %v, want ErrNoCapacity (A holds both slots)", err)
+	}
+	if got := b.Active("ws224"); got != 2 {
+		t.Fatalf("gate B sees active = %d, want 2 (shared counts)", got)
+	}
+	// A release frees a slot for B.
+	leases := a.leases
+	for _, lease := range leases {
+		if a.Release(lease.ID, "turn_complete") {
+			break
+		}
+	}
+	lease, err := b.AcquireWorker("b", 2, "")
+	if err != nil {
+		t.Fatalf("gate B acquire after A release: %v", err)
+	}
+	if lease.RouteName != "ws224" {
+		t.Fatalf("route = %s, want ws224", lease.RouteName)
+	}
+}
+
 func TestGateNoCapacityWhenAllFull(t *testing.T) {
 	g := NewGate(gateCfg([]RouteSpec{hardRoute("only", 2)}, "", 1, 20))
 	for i := 0; i < 2; i++ {

@@ -9,6 +9,7 @@ package subagents
 import (
 	"context"
 	"encoding/json"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -46,6 +47,67 @@ func TestKillAllPreservesIdleState(t *testing.T) {
 	if j.Status != jobs.StatusDone {
 		t.Fatalf("status after KillAll = %s, want done (completed turn must survive teardown)", j.Status)
 	}
+}
+
+// Two roots sharing one ledger file: root A holding the only slot
+// queues root B's work, and B's queue promotes when A releases —
+// even though the release happens in the other root.
+func TestSharedLedgerTwoRootsShareCapacity(t *testing.T) {
+	sharedPath := filepath.Join(t.TempDir(), "shared.db")
+	settings := func() string {
+		return `{
+			"subagents": {
+				"capacityGate": {
+					"enabled": true,
+					"sharedLedgerPath": "` + sharedPath + `",
+					"routes": [
+						{"name": "only", "provider": "faux-sub", "target": "local", "maxConcurrent": 1, "capacityMode": "hard"}
+					]
+				}
+			}
+		}`
+	}
+	mkRoot := func() *Manager {
+		agentDir := t.TempDir()
+		writeGateSettings(t, agentDir, settings())
+		rootSess, _ := newTestRootSession(t, t.TempDir(), agentDir)
+		return ForSession(rootSess)
+	}
+	mgrA := mkRoot()
+	mgrB := mkRoot()
+
+	gateA := mgrA.ensureGate()
+	if gateA == nil {
+		t.Fatal("root A gate not built")
+	}
+	leaseA, err := gateA.AcquireRoute("only", "occupier", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// B's invoke must queue: A holds the only slot in the shared pool.
+	args, _ := json.Marshal(map[string]any{
+		"subagents": []map[string]any{
+			{"type_name": "research", "prompt": "B first", "host": "only"},
+		},
+	})
+	result, err := mgrB.executeInvoke(context.Background(), jobs.RootAgentID, 0, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	meta, _ := result.Details.(map[string]any)
+	if queued, _ := meta["queued"].([]queuedOutcome); len(queued) != 1 {
+		t.Fatalf("B queued = %v, want 1 (A holds the shared slot)", meta["queued"])
+	}
+	// A releases; B's queue promotes via the shared poll.
+	gateA.Release(leaseA.ID, "test")
+	waitForStress(t, "B queued task to launch", 15*time.Second, func() bool {
+		for _, info := range mgrB.List() {
+			if info.State != "queued" {
+				return true
+			}
+		}
+		return false
+	})
 }
 
 func gateStressSession(t *testing.T, settings string) (*Manager, *jobs.Manager) {

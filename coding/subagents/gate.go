@@ -1,6 +1,8 @@
 package subagents
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"sync"
@@ -13,10 +15,14 @@ var ErrNoCapacity = errors.New("capacity gate: no free slot on any eligible rout
 
 // Lease is a capacity reservation on one route. Release is conditional on
 // the exact Lease ID, so duplicate or stale terminal events release nothing.
+// In shared-authority mode, TaskID/BatchID name the pre-registered ledger
+// rows created transactionally at acquire time.
 type Lease struct {
 	ID         string
 	RouteName  string
 	RunID      string
+	TaskID     string
+	BatchID    string
 	Attempt    int
 	Counted    bool // false for capacityMode "none" routes (no cap enforced)
 	AcquiredAt time.Time
@@ -34,12 +40,17 @@ type Gate struct {
 	leadSubagentMax int
 	strategy        string // "round-robin" (default), "utilization", or "most-free"
 	globalMax       int
-	active          map[string]int // route name -> counted active leases
+	active          map[string]int // route name -> counted active leases (local mirror in shared mode)
 	leases          map[string]*Lease
 	cursor          int // index into routes (worker routes only) for tie-breaking
 	seq             uint64
 	dispatchedTotal int
 	releasedByReason map[string]int
+	// shared is the shared-authority ledger (sharedLedgerPath). When set,
+	// acquire/release decisions are made transactionally against it so
+	// multiple roots on one host count against one pool.
+	shared *Ledger
+	token  string // per-process lease ID prefix in shared mode
 }
 
 // NewGate builds a gate from a parsed Config. Hard routes come from
@@ -108,6 +119,93 @@ func (g *Gate) Route(name string) (RouteSpec, bool) {
 // The lead route is never a candidate (named rule: bulk placement excludes
 // leadRoute; only an explicit pin may use it) — except in single-route
 // setups, where excluding it would leave no candidates at all.
+// EnableShared switches the gate to shared-authority mode: acquire and
+// release decisions are made transactionally against the shared ledger so
+// multiple roots on one host count against one pool. The in-memory counts
+// become a local mirror used for metrics only.
+func (g *Gate) EnableShared(l *Ledger) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.shared != nil {
+		return
+	}
+	var b [4]byte
+	_, _ = rand.Read(b[:])
+	g.token = hex.EncodeToString(b[:])
+	g.shared = l
+}
+
+// sharedAcquire reserves a slot transactionally in the shared ledger.
+// Caller must hold g.mu.
+func (g *Gate) sharedAcquire(route RouteSpec, attempt int, leadCap int) (*Lease, error) {
+	g.seq++
+	leaseID := fmt.Sprintf("lease-%s-%d", g.token, g.seq)
+	runID := fmt.Sprintf("run-%s-%d", g.token, g.seq)
+	taskID := fmt.Sprintf("task-%s-%d", g.token, g.seq)
+	batchID := fmt.Sprintf("batch-%s-%d", g.token, g.seq)
+	ok, err := g.shared.TryAcquireLease(leaseID, runID, taskID, batchID, "", route.Name, route.MaxConcurrent, g.globalMax, leadCap)
+	if err != nil {
+		return nil, err
+	}
+	if !ok {
+		return nil, ErrNoCapacity
+	}
+	lease := &Lease{
+		ID:         leaseID,
+		RouteName:  route.Name,
+		RunID:      runID,
+		TaskID:     taskID,
+		BatchID:    batchID,
+		Attempt:    attempt,
+		Counted:    true,
+		AcquiredAt: time.Now(),
+	}
+	g.leases[lease.ID] = lease
+	g.active[route.Name]++
+	g.dispatchedTotal++
+	return lease, nil
+}
+
+// selectWorkerLocked picks a worker by the gate strategy against the given
+// active counts. Caller must hold g.mu. Returns -1 when all are full.
+func (g *Gate) selectWorkerLocked(workers []RouteSpec, active map[string]int) int {
+	// Scan in cursor order so ties break by the round-robin cursor.
+	// "round-robin" (default) picks the fewest active leases, keeping
+	// routes within one count of each other; "utilization" ranks by
+	// active/maxConcurrent; "most-free" ranks by absolute free count.
+	// Full routes are skipped in every strategy.
+	best := -1
+	bestFree := 0
+	for offset := range workers {
+		idx := (g.cursor + offset) % len(workers)
+		r := workers[idx]
+		free := r.MaxConcurrent - active[r.Name]
+		if free <= 0 {
+			continue
+		}
+		if best < 0 {
+			best, bestFree = idx, free
+			continue
+		}
+		cur := workers[best]
+		switch g.strategy {
+		case "most-free":
+			if free > bestFree {
+				best, bestFree = idx, free
+			}
+		case "utilization":
+			if active[r.Name]*cur.MaxConcurrent < active[cur.Name]*r.MaxConcurrent {
+				best, bestFree = idx, free
+			}
+		default: // round-robin: fewest active
+			if active[r.Name] < active[cur.Name] {
+				best, bestFree = idx, free
+			}
+		}
+	}
+	return best
+}
+
 func (g *Gate) AcquireWorker(runID string, attempt int, provider string) (*Lease, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -127,48 +225,34 @@ func (g *Gate) AcquireWorker(runID string, attempt int, provider string) (*Lease
 	if len(workers) == 0 {
 		return nil, errors.New("capacity gate: no worker routes configured")
 	}
-	if g.globalMax > 0 && g.totalActiveLocked() >= g.globalMax {
-		return nil, ErrNoCapacity
+	active := g.active
+	if g.shared != nil {
+		// Shared authority: select against the shared counts, not this
+		// root's mirror. Fail closed when the store is unreadable.
+		snap, err := g.shared.ActiveLeasesAll()
+		if err != nil {
+			return nil, err
+		}
+		active = snap
 	}
-	// Scan in cursor order so ties break by the round-robin cursor.
-	// "round-robin" (default) picks the fewest active leases, keeping
-	// routes within one count of each other; "utilization" ranks by
-	// active/maxConcurrent; "most-free" ranks by absolute free count.
-	// Full routes are skipped in every strategy.
-	best := -1
-	bestFree := 0
-	for offset := range workers {
-		idx := (g.cursor + offset) % len(workers)
-		r := workers[idx]
-		free := r.MaxConcurrent - g.active[r.Name]
-		if free <= 0 {
-			continue
+	if g.globalMax > 0 {
+		total := 0
+		for _, n := range active {
+			total += n
 		}
-		if best < 0 {
-			best, bestFree = idx, free
-			continue
-		}
-		cur := workers[best]
-		switch g.strategy {
-		case "most-free":
-			if free > bestFree {
-				best, bestFree = idx, free
-			}
-		case "utilization":
-			if g.active[r.Name]*cur.MaxConcurrent < g.active[cur.Name]*r.MaxConcurrent {
-				best, bestFree = idx, free
-			}
-		default: // round-robin: fewest active
-			if g.active[r.Name] < g.active[cur.Name] {
-				best, bestFree = idx, free
-			}
+		if total >= g.globalMax {
+			return nil, ErrNoCapacity
 		}
 	}
+	best := g.selectWorkerLocked(workers, active)
 	if best < 0 {
 		return nil, ErrNoCapacity
 	}
 	chosen := workers[best]
 	g.cursor = (best + 1) % len(workers)
+	if g.shared != nil {
+		return g.sharedAcquire(chosen, attempt, 0)
+	}
 	return g.acquireLocked(chosen, runID, attempt), nil
 }
 
@@ -191,6 +275,11 @@ func (g *Gate) AcquireLead(runID string, attempt int) (*Lease, error) {
 	if !found {
 		return nil, fmt.Errorf("capacity gate: lead route %q is not a hard route", g.leadRoute)
 	}
+	if g.shared != nil {
+		// Both caps bind in the shared transaction: route cap and
+		// leadSubagentMax.
+		return g.sharedAcquire(route, attempt, g.leadSubagentMax)
+	}
 	// Both caps bind: the lead-subagent cap (1 by default) and the route's
 	// own maxConcurrent. Neither may be ignored because of the other.
 	if g.active[route.Name] >= g.leadSubagentMax || g.active[route.Name] >= route.MaxConcurrent {
@@ -209,6 +298,9 @@ func (g *Gate) AcquireRoute(routeName, runID string, attempt int) (*Lease, error
 	defer g.mu.Unlock()
 	for _, r := range g.routes {
 		if r.Name == routeName {
+			if g.shared != nil {
+				return g.sharedAcquire(r, attempt, 0)
+			}
 			if g.active[r.Name] >= r.MaxConcurrent {
 				return nil, ErrNoCapacity
 			}
@@ -280,6 +372,11 @@ func (g *Gate) Release(leaseID, reason string) bool {
 		if g.active[lease.RouteName] > 0 {
 			g.active[lease.RouteName]--
 		}
+		if g.shared != nil {
+			// Conditional release in the shared store: a second or stale
+			// release is a no-op there too.
+			_, _ = g.shared.ReleaseLease(lease.ID, reason)
+		}
 	}
 	if reason == "" {
 		reason = "released"
@@ -288,10 +385,17 @@ func (g *Gate) Release(leaseID, reason string) bool {
 	return true
 }
 
-// Active returns the counted active leases on a route.
+// Active returns the counted active leases on a route. In shared mode the
+// count comes from the shared ledger so other roots' leases are included;
+// the local mirror is only a fallback when the store is unreadable.
 func (g *Gate) Active(routeName string) int {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.shared != nil {
+		if n, err := g.shared.ActiveLeases(routeName); err == nil {
+			return n
+		}
+	}
 	return g.active[routeName]
 }
 
