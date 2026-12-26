@@ -700,6 +700,10 @@ func (m *Manager) executeInvokeGated(ctx context.Context, parentID string, paren
 		spec.Depth = parentDepth + 1
 		if wait {
 			spec.SilentParent = true
+			// Ported from upstream b197e6a8c: the non-gated executeInvoke sets
+			// this; without it the gate path blocks on wait:true until the
+			// child settles even when the user/hub wakes the caller.
+			spec.InterruptOnWake = true
 		}
 		var reason string
 		switch {
@@ -802,6 +806,10 @@ func (m *Manager) executeWaveGated(ctx context.Context, batchID string, prepared
 	for idx, h := range held {
 		spec := h.spec
 		spec.gateLease = h.lease
+		if wait {
+			spec.SilentParent = true
+			spec.InterruptOnWake = true // see executeInvokeGated
+		}
 		var res InvokeResult
 		var err error
 		if wait {
@@ -871,6 +879,18 @@ func (m *Manager) gatedInvokeResult(launched []InvokeResult, queued []queuedOutc
 		verb = "Completed"
 	}
 	msg := fmt.Sprintf("%s subagent(s) (batch %s):\n%s", verb, batchID, marshalToolJSON(launched))
+	if wait {
+		interrupted := 0
+		for _, r := range launched {
+			if r.Interrupted {
+				interrupted++
+			}
+		}
+		if interrupted > 0 {
+			msg = fmt.Sprintf("Wait interrupted by an incoming message (%d subagent(s) still running in background — handle the message now; they will report back when done, or use wait / manage_subagents) (batch %s):\n%s",
+				interrupted, batchID, marshalToolJSON(launched))
+		}
+	}
 	if len(launched) == 0 && len(queued) > 0 {
 		msg += fmt.Sprintf("\n(all routes full — %d task(s) queued for capacity)", len(queued))
 	}
