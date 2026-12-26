@@ -276,6 +276,11 @@ func (h *UpiLiveHUD) Render(width int) []string {
 	}
 	lines = append(lines, borderFg+"╭─"+topInner+borderFg+"─╮"+reset)
 
+	// Persistent config parse error banner (settings.json / models.json) so malformed JSON never goes unnoticed.
+	if cfgWarn := h.m.configLoadWarningLine(); cfgWarn != "" {
+		lines = append(lines, boxRow(roseFg+"⚠ "+cfgWarn))
+	}
+
 	// Rows: up to 6 active (non-terminal) jobs/agents
 	maxRows := 6
 	if len(activeJobs) == 0 {
@@ -820,4 +825,29 @@ func (m *InteractiveMode) upiKeyBarComponent() tui.Component {
 		return nil
 	}
 	return UpiKeyBar{}
+}
+
+// configLoadWarningLine returns a compact single-line warning whenever settings.json
+// or models.json failed to parse, so broken JSON configs remain visible in Live Activity
+// until fixed and reloaded.
+func (m *InteractiveMode) configLoadWarningLine() string {
+	if m == nil {
+		return ""
+	}
+	var parts []string
+	if m.opts.SettingsManager != nil {
+		if summary := m.opts.SettingsManager.LoadErrorSummary(); summary != "" {
+			parts = append(parts, summary)
+		}
+	}
+	if m.opts.ModelRegistry != nil {
+		if loadErr := strings.TrimSpace(m.opts.ModelRegistry.LoadError()); loadErr != "" {
+			firstLine := strings.SplitN(loadErr, "\n", 2)[0]
+			parts = append(parts, "models.json: "+firstLine)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return "Config parse error — " + strings.Join(parts, " | ") + " (fix JSON & run /reload)"
 }

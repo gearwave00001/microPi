@@ -596,57 +596,6 @@ func TestGoalCompleteRejectsOnVerifierFailAndPromptsAdversarially(t *testing.T) 
 	}
 }
 
-// µPi: guards /deep thinking elevation + challenger critic pass: a fail verdict recorded through the verdict tool
-// triggers one refinement pass carrying the findings; a critic that records no verdict is asked again for it,
-// twice, and then leaves the draft alone.
-func TestDeepReasoningCriticRefinement(t *testing.T) {
-	cases := []struct {
-		name           string
-		criticTurn     []ai.AssistantContentBlock
-		wantRefine     bool
-		wantCriticRuns int
-	}{
-		{"fail verdict refines", verdictTurn("v-fail", "fail", "- MAJOR: missed nil guard"), true, 1},
-		// One turn plus the two requests for its verdict.
-		{"no verdict leaves the draft", []ai.AssistantContentBlock{ai.TextContent{Text: "Looks fine."}}, false, 3},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			var criticRuns int
-			var sawRefinementPrompt bool
-			var sawFindings bool
-			sess, _ := newWorkflowTestSession(t, func(req ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
-				if promptContains(req, "Challenge this draft response rigorously") {
-					criticRuns++
-					return tc.criticTurn
-				}
-				if promptContains(req, "Deep Reasoning Challenger Review") {
-					sawRefinementPrompt = true
-					sawFindings = promptContains(req, "- MAJOR: missed nil guard")
-					return []ai.AssistantContentBlock{ai.TextContent{Text: "Refined answer including nil guard."}}
-				}
-				return []ai.AssistantContentBlock{ai.TextContent{Text: "Initial draft answer."}}
-			}, extension.NoopUIContext, nil)
-
-			origThinking := sess.ThinkingLevel()
-			promptAndWaitSettled(t, sess, "/deep analyze concurrency safety")
-			if criticRuns != tc.wantCriticRuns {
-				t.Fatalf("criticRuns = %d, want %d", criticRuns, tc.wantCriticRuns)
-			}
-			if sawRefinementPrompt != tc.wantRefine || sawFindings != tc.wantRefine {
-				t.Fatalf("refinement pass = %v, findings carried = %v; want both %v", sawRefinementPrompt, sawFindings, tc.wantRefine)
-			}
-			// Single-shot /deep restores thinking level and turns deep mode off after settling.
-			if snap := sess.WorkflowSnapshot(); snap.DeepReasoning {
-				t.Fatalf("expected single-shot /deep to turn off after settle, got %+v", snap)
-			}
-			if got := sess.ThinkingLevel(); got != origThinking {
-				t.Fatalf("thinkingLevel = %q, want restored %q", got, origThinking)
-			}
-		})
-	}
-}
-
 // µPi: guards /teamwork 3-tier Sentinel guard, Orchestrator launch, and shared task board persistence.
 func TestTeamworkSentinelAndOrchestratorBoard(t *testing.T) {
 	speccov.SatisfiesLeanClaim(t, "TW-UNIQUE-ORCH:792830461207")

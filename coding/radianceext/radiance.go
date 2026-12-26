@@ -287,11 +287,18 @@ func (s storedModel) toAIModel() *ai.Model {
 		reasoning = true
 		maxThinking = ai.ThinkingLevelHigh
 	}
+	if reasoning && len(thinkingMap) == 0 && isDeepSeekV41ID(s.ID) {
+		thinkingMap = deepSeekV41ThinkingMap()
+		maxThinking = ai.ThinkingLevelMax
+	}
 	compat := &ai.ModelCompat{
 		SupportsDeveloperRole:    new(false),
 		SupportsReasoningEffort:  new(reasoning),
 		SupportsUsageInStreaming: new(true),
 		MaxTokensField:           "max_tokens",
+	}
+	if reasoning && isDeepSeekV4ID(s.ID) {
+		compat.RequiresReasoningContentOnAssistantMessages = new(true)
 	}
 	return &ai.Model{
 		ID:               s.ID,
@@ -851,6 +858,7 @@ type openAIModelsResponse struct {
 	Data []struct {
 		ID                        string          `json:"id"`
 		Name                      string          `json:"name,omitempty"`
+		OwnedBy                   string          `json:"owned_by,omitempty"`
 		MaxModelLen               int             `json:"max_model_len,omitempty"`
 		ContextLength             int             `json:"context_length,omitempty"`
 		NCtx                      int             `json:"n_ctx,omitempty"`
@@ -1041,6 +1049,9 @@ func (c *Controller) fetchModels(ctx context.Context, inferenceURL, apiKey strin
 	out := make([]storedModel, 0, len(payload.Data))
 	seen := make(map[string]struct{}, len(payload.Data))
 	for _, entry := range payload.Data {
+		if strings.EqualFold(strings.TrimSpace(entry.OwnedBy), "local-alias") {
+			continue
+		}
 		id := strings.TrimSpace(entry.ID)
 		if id == "" {
 			continue
@@ -1103,4 +1114,32 @@ func (c *Controller) fetchModels(ctx context.Context, inferenceURL, apiKey strin
 		})
 	}
 	return out, nil
+}
+
+func isDeepSeekV4ID(id string) bool {
+	lower := strings.ToLower(id)
+	return strings.Contains(lower, "deepseek-v4") || strings.Contains(lower, "deepseek-v4p")
+}
+
+func isDeepSeekV41ID(id string) bool {
+	lower := strings.ToLower(id)
+	return strings.Contains(lower, "deepseek-v4.1") || strings.Contains(lower, "deepseek-v4p1")
+}
+
+func deepSeekV41ThinkingMap() map[ai.ModelThinkingLevel]*string {
+	off := "none"
+	low := "low"
+	med := "medium"
+	high := "high"
+	xhigh := "xhigh"
+	maxLvl := "max"
+	return map[ai.ModelThinkingLevel]*string{
+		ai.ThinkingOff:     &off,
+		ai.ThinkingMinimal: nil,
+		ai.ThinkingLow:     &low,
+		ai.ThinkingMedium:  &med,
+		ai.ThinkingHigh:    &high,
+		ai.ThinkingXHigh:   &xhigh,
+		ai.ThinkingMax:     &maxLvl,
+	}
 }

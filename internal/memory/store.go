@@ -212,12 +212,108 @@ func (s *Store) Scope(scopeKey string) (*ScopedHandle, error) {
 	return &ScopedHandle{store: s, scopeKey: scopeKey}, nil
 }
 
-// ForCWD derives the canonical project scope key for cwd and returns a ScopedHandle for it.
+// ForCWD derives the canonical project scope key for cwd (unifying git worktrees and
+// clones sharing the same origin remote), transparently migrates any legacy path-hashed
+// rows for this checkout into the canonical scope, and returns a ScopedHandle for it.
 func (s *Store) ForCWD(cwd string) (*ScopedHandle, error) {
 	if cwd == "" {
 		return nil, fmt.Errorf("%w: empty cwd", ErrInvalidInput)
 	}
-	return s.Scope(ScopeForCWD(cwd))
+	id := resolveProjectIdentity(cwd)
+	for _, legacy := range id.legacyScopes {
+		if err := s.migrateLegacyScope(legacy, id.canonicalScope); err != nil {
+			return nil, err
+		}
+	}
+	return s.Scope(id.canonicalScope)
+}
+
+// migrateLegacyScope atomically moves rows from a legacy path-hashed scope key to
+// canonicalScope using BEGIN IMMEDIATE while preserving mutation_audit's append-only
+// invariant and reconciling any duplicate active/verified canonical_key collisions.
+func (s *Store) migrateLegacyScope(legacyScope, canonicalScope string) error {
+	if legacyScope == "" || canonicalScope == "" || legacyScope == canonicalScope {
+		return nil
+	}
+	ctx := context.Background()
+	conn, err := s.beginImmediate(ctx)
+	if err != nil {
+		return fmt.Errorf("memory: begin legacy scope migration: %w", err)
+	}
+
+	var hasLegacy int
+	err = conn.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM memories WHERE scope_key = ?
+			UNION ALL SELECT 1 FROM evidence WHERE scope_key = ?
+			UNION ALL SELECT 1 FROM rejected_values WHERE scope_key = ?
+			UNION ALL SELECT 1 FROM retrieval_events WHERE scope_key = ?
+			UNION ALL SELECT 1 FROM export_copies WHERE scope_key = ?
+			UNION ALL SELECT 1 FROM memories_fts WHERE scope_key = ?
+		)`, legacyScope, legacyScope, legacyScope, legacyScope, legacyScope, legacyScope).Scan(&hasLegacy)
+	if err != nil {
+		rollbackConn(conn)
+		return fmt.Errorf("memory: check legacy scope: %w", err)
+	}
+	if hasLegacy == 0 {
+		return commitConn(ctx, conn)
+	}
+
+	nowStr := formatTime(s.now())
+	// Reconcile verified duplicates before moving: if canonicalScope already has a verified
+	// memory for the same canonical_key, mark the migrating legacy row superseded so the
+	// unified scope never holds duplicate active verified memories.
+	if _, err := conn.ExecContext(ctx, `
+		UPDATE memories
+		SET status = ?, valid_to = COALESCE(valid_to, ?), expired_at = COALESCE(expired_at, ?)
+		WHERE scope_key = ?
+		  AND status = ?
+		  AND EXISTS (
+			SELECT 1 FROM memories existing
+			WHERE existing.scope_key = ?
+			  AND existing.canonical_key = memories.canonical_key
+			  AND existing.status = ?
+		  )`,
+		string(StatusSuperseded), nowStr, nowStr,
+		legacyScope, string(StatusVerified),
+		canonicalScope, string(StatusVerified),
+	); err != nil {
+		rollbackConn(conn)
+		return fmt.Errorf("memory: reconcile legacy scope collisions: %w", err)
+	}
+
+	for _, stmt := range []string{
+		`UPDATE evidence SET scope_key = ? WHERE scope_key = ?`,
+		`UPDATE memories SET scope_key = ? WHERE scope_key = ?`,
+		`UPDATE rejected_values SET scope_key = ? WHERE scope_key = ?`,
+		`UPDATE retrieval_events SET scope_key = ? WHERE scope_key = ?`,
+		`UPDATE export_copies SET scope_key = ? WHERE scope_key = ?`,
+		`UPDATE memories_fts SET scope_key = ? WHERE scope_key = ?`,
+	} {
+		if _, err := conn.ExecContext(ctx, stmt, canonicalScope, legacyScope); err != nil {
+			rollbackConn(conn)
+			return fmt.Errorf("memory: migrate legacy scope (%s): %w", stmt, err)
+		}
+	}
+	if _, err := conn.ExecContext(ctx,
+		`INSERT INTO mutation_audit(ts, actor, action, scope_key, target_id, before_json, after_json, reason)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		nowStr,
+		string(ActorSystem),
+		"scope_migrate",
+		canonicalScope,
+		legacyScope,
+		fmt.Sprintf(`{"scope_key":%q}`, legacyScope),
+		fmt.Sprintf(`{"scope_key":%q}`, canonicalScope),
+		"unified git worktree/origin project scope",
+	); err != nil {
+		rollbackConn(conn)
+		return fmt.Errorf("memory: record scope migration audit: %w", err)
+	}
+	if err := commitConn(ctx, conn); err != nil {
+		return fmt.Errorf("memory: commit legacy scope migration: %w", err)
+	}
+	return nil
 }
 
 // System returns a ScopedHandle bound to ScopeSystem (system-wide persistent facts).

@@ -57,6 +57,10 @@ func Factory() extension.ExtensionFactory {
 				if pm := ctrl.planContextMessage(); pm != "" {
 					parts = append(parts, pm)
 				}
+			case "architect":
+				if am := ctrl.architectContextMessage(); am != "" {
+					parts = append(parts, am)
+				}
 			case "goal":
 				if gm := ctrl.goalPinnedPrompt(); gm != "" {
 					parts = append(parts, gm)
@@ -73,9 +77,6 @@ func Factory() extension.ExtensionFactory {
 				if hm := ctrl.hydraContextMessage(); hm != "" {
 					parts = append(parts, hm)
 				}
-			}
-			if dm := ctrl.deepContextMessage(); dm != "" {
-				parts = append(parts, dm)
 			}
 			if len(parts) == 0 {
 				return extension.BeforeAgentStartEventResult{}, nil
@@ -116,10 +117,6 @@ func Factory() extension.ExtensionFactory {
 			ctrl, err := controllerFromCtx(ctx, pi)
 			if err != nil {
 				return extension.AgentBeforeSettleEventResult{}, nil
-			}
-			// Deep critic runs before goal continuation so a deep reasoning answer is critiqued first.
-			if res, handled := ctrl.onDeepBeforeSettle(ctx, evt); handled {
-				return res, nil
 			}
 			if res, handled := ctrl.onGoalBeforeSettle(ctx, evt); handled {
 				return res, nil
@@ -218,8 +215,8 @@ func Factory() extension.ExtensionFactory {
 		// Register workflow slash commands.
 		registerGrillCommand(pi)
 		registerPlanCommand(pi)
+		registerArchitectCommand(pi)
 		registerGoalCommand(pi)
-		registerDeepCommand(pi)
 		registerTeamworkCommand(pi)
 		registerSwarmCommand(pi)
 		registerHydraCommand(pi)

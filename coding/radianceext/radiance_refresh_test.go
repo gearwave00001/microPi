@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -902,5 +903,38 @@ func TestRadianceOfflineControllerNoBackgroundRefresh(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	if n := hits.Load(); n != 0 {
 		t.Fatalf("expected 0 HTTP hits on offline controller, got %d", n)
+	}
+}
+
+func TestRadianceSkipsLocalAliasAndEnablesDeepSeekV41MaxThinking(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{
+				{"id": "local-current", "owned_by": "local-alias", "context_length": 131072},
+				{"id": "deepseek-v4.1-flash", "owned_by": "radiance", "context_length": 262144},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	ctrl := &Controller{client: srv.Client()}
+	models, err := ctrl.fetchModels(context.Background(), srv.URL+"/v1", "")
+	if err != nil {
+		t.Fatalf("fetchModels: %v", err)
+	}
+	if len(models) != 1 || models[0].ID != "deepseek-v4.1-flash" {
+		t.Fatalf("expected only deepseek-v4.1-flash (local-alias skipped), got %+v", models)
+	}
+	m := models[0].toAIModel()
+	levels := ai.GetSupportedThinkingLevels(m)
+	if !slices.Contains(levels, ai.ThinkingXHigh) || !slices.Contains(levels, ai.ThinkingMax) {
+		t.Fatalf("expected xhigh and max for radiance deepseek-v4.1-flash, got %v", levels)
+	}
+	if m.Capabilities.MaxThinking != ai.ThinkingLevelMax {
+		t.Fatalf("MaxThinking = %q, want %q", m.Capabilities.MaxThinking, ai.ThinkingLevelMax)
+	}
+	if m.ProviderMeta.Compat == nil || m.ProviderMeta.Compat.RequiresReasoningContentOnAssistantMessages == nil || !*m.ProviderMeta.Compat.RequiresReasoningContentOnAssistantMessages {
+		t.Fatalf("expected RequiresReasoningContentOnAssistantMessages=true, got %+v", m.ProviderMeta.Compat)
 	}
 }

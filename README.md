@@ -6,22 +6,22 @@
 
 <p align="center">
   <b>She said it's the perfect size. This time it's true.</b><br>
-  The Pi coding agent, tuned so the model wastes less time. Now one static Go binary, built on PiG.<br>
-  Native executable · sees its compiler errors after every edit · never sleeps on a build · cheaper context
+  The Pi coding agent, rebuilt as one static Go binary on PiG — tuned for speed, multi-agent workflows, lossless compaction, and formally verified invariants.<br>
+  Obsidian &amp; Gold TUI · Hydra Split-Grid Hub · Lossless Chat Recall · Zero-Config Web Search · 47 gpi + Lean 4 proofs
 </p>
 
 <p align="center">
-  <b>12–18× faster start</b> · <b>4–7× less CPU per turn</b> · <b>30–50% of Pi's memory</b> · fewer turns<br>
-  <sub>Harness cost against Pi 1.3.0 on Node, same scripted model. <a href="#benchmarks">How it was measured</a> · <a href="https://code000-211.github.io/microPi/"><b>Interactive Demo</b></a> · <a href="#support">Support</a></sub>
+  <b>12–18× faster start</b> · <b>4–7× less CPU per turn</b> · <b>30–50% of Pi's memory</b> · <b>55 live settings in <code>/settings</code></b><br>
+  <sub>Harness cost against Pi 1.3.0 on Node, same scripted model. <a href="#screenshots">Screenshots</a> · <a href="#benchmarks">Benchmarks</a> · <a href="https://code000-211.github.io/microPi/"><b>Interactive Demo</b></a> · <a href="#support">Support</a></sub>
 </p>
 
 ---
 
 Most of a coding agent's time is the model, not the program around it. µPi works on the program anyway, because it
 decides **how many turns the model needs**: what it learns after an edit, how it waits for a build, how fast it finds
-code and how much context it sends again. And the program itself should cost next to nothing: µPi 0.3.0 is
-**[PiG](https://github.com/MichaelKinsy/PiG)** (Pi in Go) with µPi's features built in, one executable with no
-runtime to install. Explore the architecture and live feature walkthrough on the
+code, how cleanly multiple agents coordinate, and how much context it sends again. Built on
+**[PiG](https://github.com/MichaelKinsy/PiG)** (Pi in Go), µPi ships as one static executable (`upi`) with no runtime
+to install. Explore the architecture and live feature walkthrough on the
 [interactive demo page](https://code000-211.github.io/microPi/). Every claim below has a measurement, or says it has none.
 
 ## What you get
@@ -29,17 +29,38 @@ runtime to install. Explore the architecture and live feature walkthrough on the
 | | Stock Pi | µPi |
 |---|---|---|
 | ⚡ **The program itself** | Node.js, `npm install`, ~280 ms to start | **One static executable** (`upi`), no runtime: **~15 ms** to start, ~3 ms of CPU per turn |
+| 🎨 **Obsidian & Gold TUI** | Plain terminal chrome | **`upi-dark` default theme**, O2 Powerline status bar, active-only **Live Activity Drawer** (`alt+a`) with inter-agent ticker, quick keybar, and `//` full command list |
+| 🖥️ **Fullscreen Hydra Hub** | Basic background job list | **`alt+j` Fullscreen Hub** with multi-pane **Hydra Split-Grid** (`g` toggle), 2D navigation, live color-coded **Message Board**, and scrollable Agent Feed (`f`) |
+| 🐙 **Multi-Agent Workflows** | DIY extensions | Built-in **`/architect`** (Hydra → Grill-Me → Lean Plan), **`/hydra`** (2–8 parallel web-research peers), **`/swarm`** (fan-out/fan-in), **`/teamwork`** (3-tier Sentinel + worktrees), **`/goal`**, **`/plan`**, **`/grill-me`** |
+| 🧠 **Lossless Compaction & Recall** | Stops 14–95 s for every compaction; details lost in summary | **Background prompt-cache summaries** + **On-Demand Chat Recall** (`chat_search` & `chat_read`) over the active branch + verbatim task preservation + **60% smaller** resumed requests |
+| 🌐 **Zero-Config Web Search** | Requires external search server or API keys | **`web_search` works out of the box** (DuckDuckGo HTML + Wikipedia fallback; optional SearXNG/Brave/Tavily/Perplexity) + SSRF-hardened **`web_fetch`** with query-focused passage extraction |
+| ⚙️ **OMP-Style `/settings`** | Flat scrolling list | **Fullscreen 7-tab `/settings` menu** (55 live settings, `←/→` tabs, `Enter` value-adjust with live theme preview, `/` cross-category search, `r` reset) |
 | 🛠️ **After an edit** | Finds out at the next build that it broke something | Gets the compiler's **new** errors before its next step, from 10 languages' checkers in the background |
-| ⏳ **Long builds and tests** | `sleep 295; tail build.log`: 97 real sleeps waited 3.2 h | The command becomes a **background job that wakes the agent** when it ends. A `wait` tool, a job hub (`alt+j`), timeouts move builds to the background instead of killing them |
-| ✏️ **Editing** | Refuses edits of files it saw only via `cat`/`grep`: 21% of real edits | Exact edits apply directly. A missed edit shows **the closest lines** with line numbers. `sed -i` is checked like an edit |
-| 🔍 **Finding code** | `grep` and hope | `project_search`: the definition first in **83%** of lookups (grep: 55%), in **0.03–0.05 ms**. `grep`/`find` in the process with a file cache |
-| 🧠 **Long sessions** | Stops 14–95 s for every compaction summary | Summary made **ahead, in the background, from the prompt cache**. Your task survives compaction word for word. Old tool results shortened: **60% smaller requests** on a resumed long session |
-| 💬 **Turns** | Starts by listing the folder; one call per response | Project listing in the prompt, edit and test in one response, smaller system prompt |
-| 🌐 **Remote work** | Extensions that replace the tools with plain ones | `/remote host:folder`: read, edit, write and bash over ssh with every feature above |
-| 📏 **Cut-off answers** | An answer cut off at the output limit ends the run | The model is told and goes on, thinking one level less |
+| ⏳ **Long builds and tests** | `sleep 295; tail build.log`: 97 real sleeps waited 3.2 h | Commands move to **background jobs that wake the agent** when done, plus `wait` tool and timeout-to-background |
+| ✏️ **Editing & Code Search** | Refuses edits on `cat`/`grep`-seen files (21%); `grep` only | Exact unique edits apply directly, closest-line hints on miss, `sed -i` checked like `edit`, **`project_search`** finds definitions first in **83%** of lookups (**0.03–0.05 ms**) |
+| 📏 **Guardrails & Local LLMs** | No token meter; manual local server config | Opt-in **`--max-tokens`** self-meter, per-run **`--max-context-tokens`** cap, **Radiance** localhost auto-discovery, opt-in persistent **`/memory`**, and **`/remote`** over SSH |
+| 🛡️ **Formal Verification** | Tests only | **47/47 Go-Prove-It (`gpi`)** Go→Lean proofs + **Lean 4** state-machine specs (`ChatRecall`, `HarnessInvariants`, `TokenBudget`, `Teamwork`, `Swarm`, `Hub`, 0 `sorryAx`) |
 
-Everything is on by default. Pi's skills, settings, sessions and TypeScript extensions work as they are (extensions
-through a Node.js sidecar, see [Extensions](#extensions)); µPi keeps its own in `~/.micropi`.
+Everything is on by default (except opt-in persistent `/memory` and opt-in `--max-tokens`). Pi's skills, settings,
+sessions and TypeScript extensions work as they are (extensions through a Node.js sidecar, see
+[Extensions](#extensions)); µPi keeps its own in `~/.micropi`.
+
+## Screenshots
+
+### Obsidian & Gold TUI + Live Activity Drawer (`Alt+A`)
+<p align="center">
+  <img src="docs/assets/screenshot-tui-activity.png" alt="µPi Obsidian and Gold TUI with Live Activity Drawer and Powerline bar" width="100%" />
+</p>
+
+### Fullscreen Hub — Hydra Split-Grid & Color-Coded Message Board (`Alt+J`)
+<p align="center">
+  <img src="docs/assets/screenshot-hydra-hub.png" alt="µPi Fullscreen Hub with 4-pane Hydra Split-Grid and Live Message Board" width="100%" />
+</p>
+
+### OMP-Inspired Fullscreen `/settings` Menu (7 Tabs, 55 Live Settings)
+<p align="center">
+  <img src="docs/assets/screenshot-settings-menu.png" alt="µPi OMP-style Fullscreen Settings Menu" width="100%" />
+</p>
 
 ## Benchmarks
 
@@ -463,18 +484,70 @@ run's time was the model's. So:
 </details>
 
 <details>
-<summary><b>Subagents and Native Workflows</b>: Hub, /grill-me, /plan, /goal, /teamwork, /deep</summary>
+<summary><b>Lossless Compaction &amp; On-Demand Chat Recall</b>: chat_search, chat_read, Lean 4 verified</summary>
+
+### Lossless Compaction &amp; On-Demand Chat Recall
+
+Compaction keeps the active context window lean, while every original message remains losslessly persisted in the session JSONL on disk. When you refer back to a pre-compaction detail (a constant, flag, error message, or decision), the model retrieves it on demand:
+
+- **`chat_search(query, role?, limit?)`**: Case-insensitive token search over the current session's **Active Branch** (`GetBranch()`), tagging pre-compaction hits with `[compacted]`. Exact-phrase and all-terms (AND) matches rank first; partial-term (OR) fallback activates only when zero AND hits exist. Supports `role` filtering (`all`, `user`, `assistant`, `tool`) and caps results at `limit` ≤ 20 with 240-rune centered snippets.
+- **`chat_read(id, before?, after?, max_chars?)`**: Retrieves the exact target message plus visible neighboring turns (`before`/`after` default `1`, max `5` each) under a target-priority character budget (`6,000` default, `16,000` hard cap) so giant neighbor tool outputs can never starve the target.
+- **KV-cache stability &amp; hygiene**: Always registered from turn 1 (zero schema churn), injects a one-line reminder only once compaction occurs, strictly scoped to the caller's active branch (fail-closed on off-branch IDs), excludes `thinking` blocks and own `chat_search`/`chat_read` outputs (anti-recursion), and strictly honors `context_edit` deletions (non-resurrection). Safe in read-only modes (`/plan`, `/review`) and subagent sessions.
+- **Formally specified**: Verified by [`formal/ChatRecall.lean`](formal/ChatRecall.lean) (17/17 theorems, 0 `sorryAx`), [`docs/adr/0001-chat-recall.md`](docs/adr/0001-chat-recall.md), and 5 `gpi` Go→Lean contracts.
+
+</details>
+
+<details>
+<summary><b>Zero-Config Web Search &amp; web_fetch</b>: DuckDuckGo + Wikipedia out of the box, SSRF-hardened</summary>
+
+### Zero-Config Web Search &amp; `web_fetch`
+
+Built-in `builtin:websearch` works out of the box with **zero configuration** — no local SearXNG installation or API key required:
+
+- **`web_search(query, fetch?)`**: Defaults to DuckDuckGo HTML with automatic Wikipedia fallback, deduplicating hits by host/URL. Automatically upgrades to **SearXNG** (`webSearch.searxngUrl` / `MICROPI_SEARXNG_URL`), **Brave** (`BRAVE_API_KEY`), **Tavily** (`TAVILY_API_KEY`), or **Perplexity** (`PERPLEXITY_API_KEY`) when configured.
+- **`web_fetch(url, query?, max_chars?)`**: Fetches public `http(s)` pages with full SSRF protection (blocks private/loopback/link-local/RFC 5737/3849/reserved IPs, blocks HTTPS→HTTP redirect downgrades, isolates API keys from redirects). Passing `query` performs Hydra-style query-focused passage extraction so only the most relevant paragraphs enter the context window.
+
+</details>
+
+<details>
+<summary><b>Subagents and Native Workflows</b>: Hydra Split-Grid Hub, /architect, /hydra, /swarm, /teamwork, /goal, /plan, /grill-me</summary>
 
 ### Subagents and Native Workflows
 
-µPi ships built-in in-process `builtin:subagents` and `builtin:workflows` extensions alongside PiG's stock built-ins (`builtin:mcp`, `builtin:codemode`, `builtin:tool-search`). Disable any built-in via `settings.json` (`"extensions": ["-builtin:workflows"]`).
+µPi ships built-in in-process `builtin:subagents`, `builtin:workflows`, `builtin:chat-recall`, `builtin:websearch`, `builtin:radiance`, `builtin:fastxiv`, `builtin:memory`, and `builtin:ollamacloud` extensions alongside PiG's stock built-ins (`builtin:mcp`, `builtin:codemode`, `builtin:tool-search`). Disable any built-in via `settings.json` (`"extensions": ["-builtin:workflows"]`).
 
-- **Subagent Hub (`alt+j` / `/jobs`)**: Spawn specialized child agents (`research`, `architect`, `implementer`, `challenger`, `verifier`, `orchestrator`) or custom roles via `invoke_subagent` and `define_subagent`. Parallel write-capable workers run in isolated git worktrees; communicate via `send_message`, inspect live trees and transcripts in the Hub, and press `m` to steer or `x` to stop a subagent tree.
-- **`/grill-me`**: Structured design interview using `ask_question` (multi-choice, multi-select, recommended choice, write-in `Other`, `Skip`), auto-exiting once a handoff decision is chosen.
-- **`/plan`**: Strict read-only planning mode (blocks `edit`, `write`, `powershell`, mutating `bash`, `define_subagent`, and write-capable subagents). Persists the plan artifact and prompts for approval (`Execute now`, `/goal`, `/teamwork`, or refine) once the turn settles.
-- **`/goal`**: Autonomous execution loop with persisted round, duration, and cost guardrails (`maxRounds`, `maxDurationMin`, `maxCostUSD`). `goal_complete` runs configured verification commands and an independent read-only `verifier` subagent (fail-closed) before finalizing.
-- **`/teamwork`**: 3-tier orchestration (read-only Sentinel, Orchestrator with shared task board `team_task_*` and `team_merge_worktree`, and parallel workers in isolated worktrees) with a bounded liveness watchdog.
-- **`/deep`**: Elevates thinking level and runs an independent `challenger` critic pass before settling (`/deep on|off|<prompt>`).
+- **Fullscreen Hydra Split-Grid Hub (`alt+j` / `/jobs`)**: Spawn specialized child agents (`research`, `architect`, `implementer`, `challenger`, `verifier`, `orchestrator`) or custom roles via `invoke_subagent` and `define_subagent` (default concurrency **8**, configurable in `/settings`). Toggle between the **Hydra Split-Grid** (multi-pane mini-µPi terminals with 2D navigation, pagination, and live color-coded **Message Board**) and classic list view with `g`, open the scrollable Agent Feed with `f`, message any agent with `m`, or stop a subtree with `x`.
+- **`/hydra [2-8] <question> | status | stop`**: Launches a parallel web-research team of 2–8 peers (default `3`, configurable in `/settings`) that investigate angles simultaneously using `web_search` + query-focused `web_fetch`, cross-check findings live via `send_message`, and synthesize a source-cited report.
+- **`/swarm`**: Flat fan-out/fan-in parallel worker pool (default concurrency **8**, bounded retries, optional independent adversarial auditor on `swarm_collect`).
+- **`/teamwork`**: 3-tier orchestration (read-only Sentinel, Orchestrator with shared task board `team_task_*` and `team_merge_worktree`, and parallel workers in isolated git worktrees) with a bounded liveness watchdog.
+- **`/goal`**: Autonomous execution loop with persisted round, duration, token, and cost guardrails (`maxRounds`, `maxDurationMin`, `maxTokens`, `maxCostUSD`). `goal_complete` runs verification commands and an independent read-only `verifier` subagent (fail-closed) before finalizing.
+- **`/architect [--fast] [--peers N] <task>`**: 3-phase strict read-only architecture & planning mode combining **Hydra** parallel read-only discovery → **Grill-Me** structured `ask_question` design interview → persisted **Lean Plan** (`plan_update`) + approval gate (`Execute`, `/goal`, `/teamwork`, `/swarm`, or `Refine`).
+- **`/plan`**: Strict read-only planning mode (blocks `edit`, `write`, mutating `bash`, and write-capable subagents). Persists the plan artifact and prompts for approval (`Execute now`, `/goal`, `/teamwork`, or refine).
+- **`/grill-me`**: Structured design interview using `ask_question` (multi-choice, multi-select, recommended option, write-in `Other`, `Skip`).
+
+</details>
+
+<details>
+<summary><b>OMP-Inspired Fullscreen /settings Menu</b>: 7 categories, 55 live settings</summary>
+
+### OMP-Inspired Fullscreen `/settings` Menu
+
+Press `/settings` in µPi to open the Obsidian &amp; Gold fullscreen settings hub (7 tabs, 55 live settings):
+
+- **Intuitive keyboard controls**: `←/→` (or `Tab` / `1–7`) switch tabs, `↑/↓` select a row, `Enter` toggles booleans or enters value-adjust mode (`←/→` cycles values with live theme preview, `Enter` saves, `Esc` cancels), `/` live-searches across all 7 categories, and `r` resets any setting to its default.
+- **Categories**: `1:Display`, `2:Models` (compaction caps/percent/reserve/keep-recent, HTTP idle timeout, session token budget), `3:Subagents` (concurrency, nesting depth, cache reuse, tier models), `4:Workflows` (`/swarm`, `/hydra`, `/goal`, `/teamwork`, background checks), `5:Tools & Web` (`web_search`, SearXNG URL, `chat_recall`, `/memory`, Radiance auto-discovery), `6:Input`, and `7:Privacy`.
+
+</details>
+
+<details>
+<summary><b>Formal Verification</b>: Go-Prove-It (gpi) &amp; Lean 4</summary>
+
+### Formal Verification (Go-Prove-It &amp; Lean 4)
+
+Critical bounds, arithmetic, and state-machine invariants in µPi are machine-checked — not just tested:
+
+- **Go-Prove-It (`gpi check`)**: **47/47** direct Go→Lean proofs in [`gpi.json`](gpi.json) covering token-budget metering, compaction thresholds, image eviction, bash/PTY truncation, swarm concurrency/retries, Hub grid geometry, context gauge math, `web_fetch` char clamping, `/hydra` peer bounds, and Chat Recall bounds/budgets.
+- **Lean 4 Specifications (`formal/`)**: Zero `sorryAx` across [`formal/ChatRecall.lean`](formal/ChatRecall.lean) (17 theorems + 5 non-vacuity witnesses), [`formal/HarnessInvariants.lean`](formal/HarnessInvariants.lean) (30 theorems), [`formal/TokenBudget.lean`](formal/TokenBudget.lean), and the multi-agent protocol models (`Teamwork`, `Swarm`, `Hub`, `Autoresearch`), mapped 1:1 to Go code in [`formal/Correspondence.md`](formal/Correspondence.md).
 
 </details>
 
@@ -536,9 +609,17 @@ Everything above is on by default (except persistent memory, which is opt-in).
 
 | Setting or variable | Effect |
 |---|---|
+| `--max-tokens <N>`, `MICROPI_MAX_TOKENS`, `upi.maxTokens` | Opt-in session token budget cap with KV-cache-friendly self-meter (e.g. `4M`, `500k`; `0` = off) |
+| `--max-context-tokens <N>`, `MICROPI_MAX_CONTEXT_TOKENS` | Per-run auto-compaction context cap without modifying `settings.json` (e.g. `64k`, `200k`; `0` disables cap) |
+| `compaction.maxContextTokens`, `compaction.maxContextPercent` | Persistent auto-compaction threshold cap (default `128000`) or percentage of model window (`1–100`, also supported per model under `compaction.modelOverrides`) |
+| `subagents.maxConcurrent`, `subagents.maxDepth`, `subagents.cacheReuse` | Subagent concurrency (default `8`), nesting depth (`3`), and forked KV-cache prefix reuse (`true`) |
+| `workflows.swarm.*`, `workflows.hydra.defaultPeers` | Workflow concurrency (default `8`), retries, and `/hydra` default peers (`3`) |
+| `webSearch.enabled`, `webSearch.searxngUrl`, `MICROPI_WEB_SEARCH` | Toggle zero-config `web_search`/`web_fetch` or point to a self-hosted SearXNG instance |
+| `chatRecall.enabled`, `chatRecall.defaultMaxChars` | Toggle lossless `chat_search`/`chat_read` and default read char budget (`6000`, max `16000`) |
+| `upi.liveActivityExpanded`, `upi.hubDefaultView` | Default state of the Live Activity drawer (`true`) and Fullscreen Hub view (`grid` or `list`) |
+| `radiance.autoDiscover`, `RADIANCE_AUTO_DISCOVER` | Toggle automatic local Radiance inference server discovery on `localhost` (default `true`) |
 | `MICROPI_MEMORY=on\|off` | Override opt-in persistent memory (`~/.micropi/agent/memory.json`; see [docs/memory.md](docs/memory.md)) |
-| `compaction.maxContextTokens` | Cap for the compaction threshold (default 128000; configurable live in `/settings` -> `Compaction limit`) |
-| `checks.enabled` | Toggle post-edit background compiler/linter checks live (configurable in `/settings` -> `Background checks`) |
+| `checks.enabled` | Toggle post-edit background compiler/linter checks live (configurable in `/settings`) |
 | `toolResultPruning` | Shortening old tool results: `enabled`, `triggerTokens` (40000), `keepRecent` (8), `minChars` (2000) |
 | `PI_PROJECT_SNAPSHOT=off` | No project listing in the system prompt |
 | `--remote <host>[:<folder>]`, `PI_REMOTE` | Start working on that machine (as `/remote`; dynamically hides local-only tools `grep`/`find`/`ls`/`project_search` and pauses local checks while connected) |
@@ -550,7 +631,7 @@ Everything above is on by default (except persistent memory, which is opt-in).
 | `PI_RADISA`, `PI_RADISA_TIMEOUT`, `PI_RADISA_JOBS`, `RADISA_COMPILE_COMMANDS` | The RDNA4 check (above) |
 | `UPI_NODE_RUNTIME_SHARED=off` | Keep the extensions' Node side in the home folder instead of next to `upi` |
 | `MICROPI_USE_PI_DIRS=1` | Use Pi's `~/.pi` folders instead of `~/.micropi` |
-| `app.jobs.hub` keybinding | Opens the job & subagent hub (default `alt+j`) |
+| `app.jobs.hub` keybinding | Opens the fullscreen job & subagent hub (default `alt+j`) |
 
 </details>
 

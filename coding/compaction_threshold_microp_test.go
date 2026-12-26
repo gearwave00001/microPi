@@ -136,8 +136,8 @@ func TestMaxContextTokensCapsTheThresholdNotTheWindow(t *testing.T) {
 // compaction.maxContextTokens or compaction.enabled changes on disk (e.g. from Desktop Settings).
 func TestCompactionThresholdUpdatesOnReloadSettings(t *testing.T) {
 	s := thresholdSession(t, `{}`, 200_000)
-	if got := s.CompactionThreshold(); got != 128_000 {
-		t.Fatalf("default CompactionThreshold() = %d, want 128000", got)
+	if got := s.CompactionThreshold(); got != 140_000 {
+		t.Fatalf("default CompactionThreshold() = %d, want 140000 (70%% of 200000)", got)
 	}
 	if err := s.SettingsManager().SetCompactionMaxContextTokens(64_000); err != nil {
 		t.Fatalf("SetCompactionMaxContextTokens(64000): %v", err)

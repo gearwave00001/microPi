@@ -290,6 +290,36 @@
       "package": "chatrecallext",
       "signature": "neighborReadBudgetU32(clampedTotal, targetAlloc uint32) uint32",
       "expect": "choose(targetAlloc >= clampedTotal, 0, clampedTotal - targetAlloc)"
+    },
+    {
+      "file": "coding/session_meter.go",
+      "package": "coding",
+      "signature": "shouldEmitTokenMeter(assistantMessages, interval, cap uint64, onIntervalBoundary, warnedThisTurn bool) bool",
+      "expect": "!warnedThisTurn && interval > 0 && assistantMessages > 0 && (onIntervalBoundary || (cap > 0 && assistantMessages == 3))"
+    },
+    {
+      "file": "internal/snapshots/bounds.go",
+      "package": "snapshots",
+      "signature": "clampUndoStepsU32(requested, available uint32) uint32",
+      "expect": "choose(available == 0, 0, choose(requested == 0, 1, min(requested, available)))"
+    },
+    {
+      "file": "internal/snapshots/bounds.go",
+      "package": "snapshots",
+      "signature": "undoStartIndexU32(available, clampedSteps uint32) uint32",
+      "expect": "choose(clampedSteps >= available, 0, available - clampedSteps)"
+    },
+    {
+      "file": "internal/snapshots/bounds.go",
+      "package": "snapshots",
+      "signature": "capCheckpointRetentionStartU32(total, maxKeep uint32) uint32",
+      "expect": "choose(total > maxKeep, total - maxKeep, 0)"
+    },
+    {
+      "file": "internal/snapshots/bounds.go",
+      "package": "snapshots",
+      "signature": "isLargeSnapshotFileU64(sizeBytes, maxBytes uint64) bool",
+      "expect": "sizeBytes > maxBytes"
     }
   ]
 }

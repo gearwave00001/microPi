@@ -28,6 +28,12 @@ lean_lib «ChatRecall» where
   srcDir := "."
   globs := #[.one `ChatRecall]
 
+/-- Per-turn shadow-git workspace snapshots and /undo safety invariants. -/
+@[default_target]
+lean_lib «Snapshots» where
+  srcDir := "."
+  globs := #[.one `Snapshots]
+
 /-- Spec coverage registry consumed by the `spec-manifest` generator. -/
 lean_lib «Spec» where
   srcDir := "."

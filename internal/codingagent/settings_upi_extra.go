@@ -156,3 +156,20 @@ func (sm *SettingsManager) GetDefaultMaxTokens() int {
 	}
 	return v
 }
+
+// GetTokenMeterInterval reports how often µPi appends the 1-line resource meter
+// to the model context on continuing tool turns: 1 = every turn (default),
+// N > 1 = every N turns, 0 = disabled.
+func (sm *SettingsManager) GetTokenMeterInterval() int {
+	v := sm.GetExtraInt(1, "upi", "tokenMeterInterval")
+	if v < 0 {
+		return 0
+	}
+	return v
+}
+
+// GetTurnSnapshotsEnabled reports whether per-turn shadow-git snapshots for /undo
+// are enabled (default true).
+func (sm *SettingsManager) GetTurnSnapshotsEnabled() bool {
+	return sm.GetExtraBool(true, "upi", "turnSnapshots")
+}

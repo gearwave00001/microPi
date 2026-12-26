@@ -26,18 +26,13 @@ type Controller struct {
 	sess *coding.Session
 	pi   extension.API
 
-	mu                   sync.Mutex
-	activeMode           string // "" | "grill" | "plan" | "goal" | "teamwork" | "swarm" | "hydra" | "autoresearch"
-	grillTopic           string
-	hydraTopic           string
-	hydraPeers           int
-	deepReasoning        bool
-	deepSingleShot       bool
-	deepPhase            string // "" | "analyzing" | "critic" | "refining"
-	deepCriticDone       bool
-	deepPrevThinking     ai.ModelThinkingLevel
-	deepElevatedThinking ai.ModelThinkingLevel
-	deepHasPrevThink     bool
+	mu             sync.Mutex
+	activeMode     string // "" | "grill" | "plan" | "architect" | "goal" | "teamwork" | "swarm" | "hydra" | "autoresearch"
+	grillTopic     string
+	hydraTopic     string
+	hydraPeers     int
+	architectPeers int
+	architectFast  bool
 
 	plan     *coding.PlanSnapshot
 	goal     *goalState
@@ -425,6 +420,8 @@ func (c *Controller) deactivateOtherModes(keepMode string) {
 		c.stopGrill()
 	case "plan":
 		c.exitPlan()
+	case "architect":
+		c.exitArchitect()
 	case "goal":
 		c.stopGoal("")
 	case "teamwork":
@@ -440,7 +437,7 @@ func (c *Controller) deactivateOtherModes(keepMode string) {
 
 func modeDisablesUpdateSteps(mode string) bool {
 	switch mode {
-	case "plan", "goal", "teamwork", "swarm", "autoresearch":
+	case "plan", "architect", "goal", "teamwork", "swarm", "autoresearch":
 		return true
 	default:
 		return false
@@ -461,7 +458,7 @@ func (c *Controller) syncActiveWorkflowTools() {
 
 	want := map[string]bool{}
 	switch mode {
-	case "plan":
+	case "plan", "architect":
 		want["plan_update"] = true
 	case "goal":
 		want["goal_update"] = true
@@ -542,13 +539,11 @@ func (c *Controller) Snapshot() coding.WorkflowSnapshot {
 
 func (c *Controller) snapshotLocked() coding.WorkflowSnapshot {
 	snap := coding.WorkflowSnapshot{
-		ActiveMode:    c.activeMode,
-		GrillTopic:    c.grillTopic,
-		HydraTopic:    c.hydraTopic,
-		HydraPeers:    c.hydraPeers,
-		DeepReasoning: c.deepReasoning,
-		DeepPhase:     c.deepPhase,
-		Steps:         slices.Clone(c.steps),
+		ActiveMode: c.activeMode,
+		GrillTopic: c.grillTopic,
+		HydraTopic: c.hydraTopic,
+		HydraPeers: c.hydraPeers,
+		Steps:      slices.Clone(c.steps),
 	}
 	if c.plan != nil {
 		cp := *c.plan
@@ -695,6 +690,21 @@ func formatStatusPill(s coding.WorkflowSnapshot) string {
 		default:
 			parts = append(parts, "plan (read-only)")
 		}
+	case "architect":
+		switch {
+		case s.Plan != nil && s.Plan.Executing:
+			done := 0
+			for _, st := range s.Plan.Steps {
+				if st.Completed {
+					done++
+				}
+			}
+			parts = append(parts, fmt.Sprintf("architect %d/%d", done, len(s.Plan.Steps)))
+		case s.Plan != nil && s.Plan.AwaitApprove:
+			parts = append(parts, "architect (awaiting approval)")
+		default:
+			parts = append(parts, "architect (read-only)")
+		}
 	case "goal":
 		if s.Goal != nil {
 			parts = append(parts, "goal "+strings.TrimPrefix(formatGoalRound(s.Goal.Round, s.Goal.MaxRounds), "Round "))
@@ -734,13 +744,6 @@ func formatStatusPill(s coding.WorkflowSnapshot) string {
 	case "autoresearch":
 		parts = append(parts, "autoresearch")
 	}
-	if s.DeepReasoning {
-		if s.DeepPhase != "" {
-			parts = append(parts, "deep:"+s.DeepPhase)
-		} else {
-			parts = append(parts, "deep")
-		}
-	}
 	if len(s.Steps) > 0 && s.ActiveMode == "" {
 		done := 0
 		for _, st := range s.Steps {
@@ -756,14 +759,6 @@ func formatStatusPill(s coding.WorkflowSnapshot) string {
 // Action dispatches structured UI workflow controls (e.g. from Desktop Workflow tab or Composer chips).
 func (c *Controller) Action(ctx context.Context, action string, payload map[string]any) (coding.WorkflowSnapshot, error) {
 	switch strings.ToLower(strings.TrimSpace(action)) {
-	case "deep_toggle":
-		enable := !c.isDeepActive()
-		if payload != nil {
-			if raw, ok := payload["enabled"].(bool); ok {
-				enable = raw
-			}
-		}
-		c.setDeepMode(enable, false)
 	case "plan_approve":
 		if err := c.approvePlan(ctx, "execute"); err != nil {
 			return c.Snapshot(), err

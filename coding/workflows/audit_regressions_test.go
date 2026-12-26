@@ -372,17 +372,9 @@ func TestUpdateStepsGatingDeepCriticLineAndAutoresearchNudge(t *testing.T) {
 	if slices.Contains(pi.GetActiveTools(), "update_steps") {
 		t.Fatalf("update_steps should be deactivated during /goal, got %v", pi.GetActiveTools())
 	}
-	// Deep critic line is omitted while /goal is active.
-	ctrl.setDeepMode(true, false)
-	if dm := ctrl.deepContextMessage(); strings.Contains(dm, "independent challenger critic") {
-		t.Fatalf("deepContextMessage should omit critic line while /goal is active: %q", dm)
-	}
 	ctrl.stopGoal("done")
 	if !slices.Contains(pi.GetActiveTools(), "update_steps") {
 		t.Fatalf("update_steps should be restored on returning to idle, got %v", pi.GetActiveTools())
-	}
-	if dm := ctrl.deepContextMessage(); !strings.Contains(dm, "independent challenger critic") {
-		t.Fatalf("deepContextMessage should include critic line outside /goal when critic is enabled: %q", dm)
 	}
 
 	// If update_steps was already inactive before entering a mode, returning to idle keeps it inactive.
@@ -644,24 +636,11 @@ func TestWidgetDeepPlanBashChainAndBoardAuditRegressions(t *testing.T) {
 		}
 	}
 
-	// Medium: deep critic exempted for swarm, teamwork, autoresearch, and goal.
 	sess, _ := newWorkflowTestSession(t, func(_ ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
 		return []ai.AssistantContentBlock{ai.TextContent{Text: "draft"}}
 	}, newFakeAskUI(), nil)
 	ctrl := forSession(sess, nil)
 	defer ctrl.Dispose()
-	ctrl.setDeepMode(true, false)
-	for _, mode := range []string{"goal", "swarm", "teamwork", "autoresearch"} {
-		ctrl.mu.Lock()
-		ctrl.activeMode = mode
-		ctrl.mu.Unlock()
-		if _, handled := ctrl.onDeepBeforeSettle(context.Background(), &extension.AgentBeforeSettleEvent{
-			Type:    "agent_before_settle",
-			Outcome: extension.AgentActivityCompleted,
-		}); handled {
-			t.Fatalf("expected onDeepBeforeSettle to skip critic in mode %q", mode)
-		}
-	}
 
 	// Medium: plan blocks manage_subagents migrate on write-capable subagents.
 	ctrl.startPlan("read-only migrate check")

@@ -104,6 +104,10 @@ func defaultReadOnlyTools() map[string]bool {
 		"find":           true,
 		"ls":             true,
 		"project_search": true,
+		"web_search":     true,
+		"web_fetch":      true,
+		"chat_search":    true,
+		"chat_read":      true,
 	}
 }
 
@@ -112,7 +116,7 @@ func defaultStateObservingToolNames() []string {
 }
 
 func defaultBookkeepingToolNames() []string {
-	return []string{"todo_write", "plan"}
+	return []string{"todo_write", "plan", "update_steps"}
 }
 
 func toolNameSet(names []string) map[string]bool {

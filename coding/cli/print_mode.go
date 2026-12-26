@@ -175,6 +175,14 @@ func startPrintMode(ctx context.Context, host printModeRuntime, opts printModeOp
 	}
 	// main.ts takes the startup diagnostics from the runtime and writes them to stderr before the mode runs (c47ad0432bb8).
 	codingagent.WriteDiagnosticsToStderr(rt.TakeUnreportedDiagnostics())
+	if host.Services != nil && host.Services.Registry() != nil && host.Services.Registry().ModelRegistry != nil {
+		if loadErr := host.Services.Registry().ModelRegistry.LoadError(); loadErr != "" {
+			codingagent.WriteDiagnosticsToStderr([]codingagent.AgentSessionRuntimeDiagnostic{{
+				Type:    "error",
+				Message: "models.json error: " + loadErr,
+			}})
+		}
+	}
 	opts.toolRegistryAllowed, opts.toolRegistryExcluded = host.ToolRegistryAllowed, host.ToolRegistryExcluded
 	return runPrintMode(ctx, rt, opts)
 }

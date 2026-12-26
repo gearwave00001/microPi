@@ -173,7 +173,7 @@ func formatPlanSteps(steps []coding.PlanStepSnapshot) string {
 func (c *Controller) isPlanReadOnly() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.activeMode == "plan" && c.plan != nil && c.plan.Active && !c.plan.Executing
+	return (c.activeMode == "plan" || c.activeMode == "architect") && c.plan != nil && c.plan.Active && !c.plan.Executing
 }
 
 func (c *Controller) planContextMessage() string {
@@ -457,7 +457,7 @@ func (c *Controller) checkPlanToolCall(toolName string, input map[string]any) (b
 
 func (c *Controller) onPlanAgentSettled(ctx context.Context) {
 	c.mu.Lock()
-	shouldPrompt := c.activeMode == "plan" && c.plan != nil && c.plan.Active && !c.plan.Executing && !c.plan.AwaitApprove &&
+	shouldPrompt := (c.activeMode == "plan" || c.activeMode == "architect") && c.plan != nil && c.plan.Active && !c.plan.Executing && !c.plan.AwaitApprove &&
 		(len(c.plan.Steps) > 0 || strings.TrimSpace(c.plan.Markdown) != "")
 	title := ""
 	stepCount := 0
@@ -614,7 +614,7 @@ func planUpdateTool(pi extension.API) extension.ToolDefinition {
 				}
 				if allDone {
 					ctrl.plan.Executing = false
-					if ctrl.activeMode == "plan" {
+					if ctrl.activeMode == "plan" || ctrl.activeMode == "architect" {
 						ctrl.activeMode = ""
 						modeCleared = true
 					}

@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -20,8 +21,8 @@ const (
 	// TokenBudgetMessageType is the customType of µPi's opt-in token budget soft warnings and hard stop notice.
 	TokenBudgetMessageType = "token-budget"
 
-	tokenMeterInterval = 5
-	tokenMeterEarly    = 3
+	defaultTokenMeterInterval = 1
+	tokenMeterEarly           = 3
 )
 
 // sessionMeterState tracks one-shot budget warnings, hard-stop emission, and tool-batch
@@ -32,6 +33,9 @@ type sessionMeterState struct {
 	budgetStopped      bool
 	turnToolCount      int
 	turnToolTerminated int
+	startedAt          time.Time
+	intervalSet        bool
+	intervalOverride   int
 }
 
 // resetTurnToolTermination clears per-turn tool-batch termination counters.
@@ -213,7 +217,98 @@ func formatContextTokens(n int) string {
 	}
 }
 
-func formatTokenMeterLine(stats SessionStats, maxTokens int) string {
+// SetTokenMeterInterval overrides how often µPi appends the 1-line resource meter
+// on continuing tool turns: 1 = every turn, N > 1 = every N turns, 0 = disabled.
+func (s *Session) SetTokenMeterInterval(n int) {
+	if s == nil {
+		return
+	}
+	if n < 0 {
+		n = 0
+	}
+	s.meterMu.Lock()
+	s.meter.intervalSet = true
+	s.meter.intervalOverride = n
+	s.meterMu.Unlock()
+}
+
+// TokenMeterInterval returns the active turn-meter interval (1 = every turn, 0 = off).
+func (s *Session) TokenMeterInterval() int {
+	return s.effectiveTokenMeterInterval()
+}
+
+func (s *Session) effectiveTokenMeterInterval() int {
+	if s == nil {
+		return 0
+	}
+	s.meterMu.Lock()
+	if s.meter.intervalSet {
+		v := s.meter.intervalOverride
+		s.meterMu.Unlock()
+		return v
+	}
+	s.meterMu.Unlock()
+	if raw := strings.TrimSpace(os.Getenv("MICROPI_TOKEN_METER_INTERVAL")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil {
+			if n < 0 {
+				return 0
+			}
+			return n
+		}
+	}
+	if sm := s.SettingsManager(); sm != nil {
+		return sm.GetTokenMeterInterval()
+	}
+	return defaultTokenMeterInterval
+}
+
+func (s *Session) meterElapsed() time.Duration {
+	if s == nil {
+		return 0
+	}
+	s.meterMu.Lock()
+	started := s.meter.startedAt
+	if started.IsZero() {
+		started = time.Now()
+		s.meter.startedAt = started
+	}
+	s.meterMu.Unlock()
+	if d := time.Since(started); d > 0 {
+		return d
+	}
+	return 0
+}
+
+func formatMeterCost(cost float64) string {
+	switch {
+	case cost < 0.01:
+		return fmt.Sprintf("$%.4f", cost)
+	case cost < 1.0:
+		return fmt.Sprintf("$%.3f", cost)
+	default:
+		return fmt.Sprintf("$%.2f", cost)
+	}
+}
+
+func formatMeterElapsed(d time.Duration) string {
+	sec := int(d.Round(time.Second) / time.Second)
+	if sec < 1 {
+		return ""
+	}
+	if sec < 60 {
+		return fmt.Sprintf("%ds", sec)
+	}
+	min := sec / 60
+	remSec := sec % 60
+	if min < 60 {
+		return fmt.Sprintf("%dm%02ds", min, remSec)
+	}
+	hr := min / 60
+	remMin := min % 60
+	return fmt.Sprintf("%dh%02dm", hr, remMin)
+}
+
+func formatTokenMeterLine(stats SessionStats, maxTokens int, elapsed time.Duration) string {
 	callWord := "calls"
 	if stats.AssistantMessages == 1 {
 		callWord = "call"
@@ -237,11 +332,26 @@ func formatTokenMeterLine(stats SessionStats, maxTokens int) string {
 	)
 	var b strings.Builder
 	fmt.Fprintf(&b, "[µPi meter: %d API %s | %s %s", stats.AssistantMessages, callWord, totalPart, breakdown)
+	if stats.Cost > 0 {
+		fmt.Fprintf(&b, " | %s", formatMeterCost(stats.Cost))
+	}
 	if stats.ContextUsage != nil && stats.ContextUsage.Tokens != nil {
-		fmt.Fprintf(&b, " | ctx %s/%s",
-			formatContextTokens(*stats.ContextUsage.Tokens),
-			formatContextTokens(stats.ContextUsage.ContextWindow),
-		)
+		if stats.ContextUsage.ContextWindow > 0 {
+			pct := float64(*stats.ContextUsage.Tokens) * 100 / float64(stats.ContextUsage.ContextWindow)
+			fmt.Fprintf(&b, " | ctx %s/%s (%.0f%%)",
+				formatContextTokens(*stats.ContextUsage.Tokens),
+				formatContextTokens(stats.ContextUsage.ContextWindow),
+				pct,
+			)
+		} else {
+			fmt.Fprintf(&b, " | ctx %s/%s",
+				formatContextTokens(*stats.ContextUsage.Tokens),
+				formatContextTokens(stats.ContextUsage.ContextWindow),
+			)
+		}
+	}
+	if elapsedStr := formatMeterElapsed(elapsed); elapsedStr != "" {
+		fmt.Fprintf(&b, " | %s", elapsedStr)
 	}
 	b.WriteByte(']')
 	return b.String()
@@ -255,6 +365,18 @@ func newMeterCustomMessage(customType, content string, display bool) agent.Agent
 		"display":    display,
 		"timestamp":  time.Now().UnixMilli(),
 	}}.WithOrderRecord()
+}
+
+// shouldEmitTokenMeter reports whether the periodic 1-line resource meter should
+// be steered on a continuing tool turn. Verified by gpi.json.
+func shouldEmitTokenMeter(assistantMessages, interval, cap uint64, onIntervalBoundary, warnedThisTurn bool) bool {
+	if warnedThisTurn || interval == 0 || assistantMessages == 0 {
+		return false
+	}
+	if onIntervalBoundary {
+		return true
+	}
+	return cap > 0 && assistantMessages == 3
 }
 
 // tokenBudgetExceeded reports whether an opt-in token cap (cap > 0) has been reached.
@@ -387,8 +509,10 @@ func (s *Session) maybeSteerTokenMeter(event agent.TurnEndEvent) {
 		}
 	}
 
-	if !warnedThisTurn && stats.AssistantMessages > 0 && (stats.AssistantMessages%tokenMeterInterval == 0 || (cap > 0 && stats.AssistantMessages == tokenMeterEarly)) {
-		line := formatTokenMeterLine(stats, cap)
+	interval := s.effectiveTokenMeterInterval()
+	if stats.AssistantMessages > 0 && interval > 0 && cap >= 0 &&
+		shouldEmitTokenMeter(uint64(stats.AssistantMessages), uint64(interval), uint64(cap), stats.AssistantMessages%interval == 0, warnedThisTurn) {
+		line := formatTokenMeterLine(stats, cap, s.meterElapsed())
 		s.agent.Steer(newMeterCustomMessage(TokenMeterMessageType, line, false))
 	}
 }

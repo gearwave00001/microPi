@@ -1,5 +1,5 @@
 // Package workflows implements microPi's native built-in workflow extension (builtin:workflows):
-// ask_question, /grill-me, /plan, /goal, /deep (Deep Reasoning), and /teamwork.
+// ask_question, /grill-me, /plan, /goal, /hydra, /swarm, /autoresearch, and /teamwork.
 package workflows
 
 import (
@@ -86,19 +86,6 @@ func (s SwarmConfig) AuditorEnabled() bool {
 	return *s.RunAuditorAgent
 }
 
-// DeepConfig configures /deep (Deep Reasoning) multi-pass options.
-type DeepConfig struct {
-	CriticPass *bool `json:"criticPass,omitempty"`
-}
-
-// CriticEnabled reports whether /deep runs a challenger critic pass before settling (default true).
-func (d DeepConfig) CriticEnabled() bool {
-	if d.CriticPass == nil {
-		return true
-	}
-	return *d.CriticPass
-}
-
 // AutoresearchConfig configures /autoresearch autonomous loop guardrails.
 type AutoresearchConfig struct {
 	MaxNudges int `json:"maxNudges,omitempty"`
@@ -115,7 +102,6 @@ type Config struct {
 	Autoresearch AutoresearchConfig `json:"autoresearch,omitempty"`
 	Teamwork     TeamworkConfig     `json:"teamwork,omitempty"`
 	Swarm        SwarmConfig        `json:"swarm,omitempty"`
-	Deep         DeepConfig         `json:"deep,omitempty"`
 	Hydra        HydraConfig        `json:"hydra,omitempty"`
 }
 
@@ -196,9 +182,6 @@ func LoadConfig(sm *coding.SettingsManager) Config {
 	}
 	if parsed.Swarm.RunAuditorAgent != nil {
 		cfg.Swarm.RunAuditorAgent = parsed.Swarm.RunAuditorAgent
-	}
-	if parsed.Deep.CriticPass != nil {
-		cfg.Deep.CriticPass = parsed.Deep.CriticPass
 	}
 	if parsed.Hydra.DefaultPeers >= 2 && parsed.Hydra.DefaultPeers <= 8 {
 		cfg.Hydra.DefaultPeers = parsed.Hydra.DefaultPeers

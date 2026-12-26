@@ -2153,6 +2153,39 @@ func (sm *SettingsManager) DrainErrors() []SettingsError {
 	return out
 }
 
+// LoadErrorSummary returns a concise non-destructive summary of any active
+// global or project settings.json parse/load error, or empty when both loaded cleanly.
+func (sm *SettingsManager) LoadErrorSummary() string {
+	if sm == nil {
+		return ""
+	}
+	sm.mu.RLock()
+	globalErr := sm.globalLoadErr
+	projectErr := sm.projectLoadErr
+	globalPath := sm.GlobalPath()
+	projectPath := ""
+	if sm.cwd != "" {
+		projectPath = filepath.Join(ProjectConfigDir(sm.cwd), "settings.json")
+	}
+	sm.mu.RUnlock()
+	var parts []string
+	if globalErr != nil {
+		if globalPath != "" {
+			parts = append(parts, fmt.Sprintf("settings.json (%s): %v", globalPath, globalErr))
+		} else {
+			parts = append(parts, fmt.Sprintf("global settings.json: %v", globalErr))
+		}
+	}
+	if projectErr != nil {
+		if projectPath != "" {
+			parts = append(parts, fmt.Sprintf("project settings.json (%s): %v", projectPath, projectErr))
+		} else {
+			parts = append(parts, fmt.Sprintf("project settings.json: %v", projectErr))
+		}
+	}
+	return strings.Join(parts, " | ")
+}
+
 // GetGlobalSettings returns the persisted global settings layer.
 func (sm *SettingsManager) GetGlobalSettings() Settings {
 	sm.mu.RLock()
@@ -3414,7 +3447,7 @@ func (sm *SettingsManager) SetCompactionMaxContextTokens(tokens int) error {
 }
 
 // SetCompactionMaxContextPercent sets compaction.maxContextPercent in global settings.
-// 0 clears the percentage setting; 1..100 sets the auto-compaction threshold as a percentage of the model window.
+// 0 disables the default percentage cap (sets disableMaxContextCap: true); 1..100 sets the auto-compaction threshold as a percentage of the model window.
 func (sm *SettingsManager) SetCompactionMaxContextPercent(percent int) error {
 	if percent < 0 || percent > 100 {
 		return fmt.Errorf("invalid compaction.maxContextPercent setting: %d. Expected 0 (off) or an integer from 1 to 100.", percent)
@@ -3424,12 +3457,16 @@ func (sm *SettingsManager) SetCompactionMaxContextPercent(percent int) error {
 			s.Compaction = &CompactionSettingsJSON{}
 		}
 		delete(s.Compaction.extra, "maxContextPercent")
+		delete(s.Compaction.extra, "disableMaxContextCap")
+		s.Compaction.disableMaxContextCapNull = false
 		if percent == 0 {
 			s.Compaction.MaxContextPercent = nil
+			s.Compaction.DisableMaxContextCap = new(true)
 			return
 		}
 		v := float64(percent)
 		s.Compaction.MaxContextPercent = &v
+		s.Compaction.DisableMaxContextCap = nil
 	})
 }
 

@@ -15,6 +15,7 @@ import (
 	"github.com/MichaelKinsy/PiG/coding/memoryext"
 	"github.com/MichaelKinsy/PiG/coding/ollamacloudext"
 	"github.com/MichaelKinsy/PiG/coding/radianceext"
+	"github.com/MichaelKinsy/PiG/coding/snapshotext"
 	"github.com/MichaelKinsy/PiG/coding/subagents"
 	"github.com/MichaelKinsy/PiG/coding/websearchext"
 	"github.com/MichaelKinsy/PiG/coding/workflows"
@@ -32,6 +33,7 @@ var BuiltInNames = []string{
 	ollamacloudext.ExtensionName,
 	websearchext.ExtensionName,
 	chatrecallext.ExtensionName,
+	snapshotext.ExtensionName,
 }
 
 // BuiltInExtensions returns microPi's native built-in extension factories for cli.MainOptions
@@ -46,6 +48,7 @@ func BuiltInExtensions() []extension.InlineExtension {
 		ollamacloudext.InlineExtension(),
 		websearchext.InlineExtension(),
 		chatrecallext.InlineExtension(),
+		snapshotext.InlineExtension(),
 	}
 }
 

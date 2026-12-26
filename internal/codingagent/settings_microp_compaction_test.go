@@ -58,7 +58,7 @@ func TestCompactionMaxContextTokensSetting(t *testing.T) {
 		settings string
 		want     int
 	}{
-		{`{}`, 128000},
+		{`{}`, defaultMaxContextTokens},
 		{`{"compaction":{"maxContextTokens":300000}}`, 300000},
 		// An explicit reserveTokens asks for a threshold of its own: the default gives way, an explicit cap stays.
 		{`{"compaction":{"reserveTokens":16384}}`, 0},
@@ -66,7 +66,7 @@ func TestCompactionMaxContextTokensSetting(t *testing.T) {
 		{`{"compaction":{"modelOverrides":{"provider/model-1000000":{"maxContextTokens":80000}}}}`, 80000},
 		{`{"compaction":{"modelOverrides":{"provider/model-1000000":{"reserveTokens":1000}}}}`, 0},
 		{`{"compaction":{"disableMaxContextCap":true}}`, 0},
-		{`{"compaction":{"disableMaxContextCap":false}}`, 128000},
+		{`{"compaction":{"disableMaxContextCap":false}}`, defaultMaxContextTokens},
 		{`{"compaction":{"maxContextTokens":null,"disableMaxContextCap":true}}`, 0},
 		{`{"compaction":{"maxContextTokens":128000,"disableMaxContextCap":null}}`, 128000},
 		{`{"compaction":{"maxContextTokens":200000,"disableMaxContextCap":true}}`, 200000},
@@ -249,7 +249,7 @@ func TestCompactionDisableMaxContextCapLayerMergeAndClone(t *testing.T) {
 			name:      "global cap cleared back to default by project maxContextTokens null",
 			global:    `{"compaction":{"maxContextTokens":256000}}`,
 			project:   `{"compaction":{"maxContextTokens":null}}`,
-			wantCap:   128000,
+			wantCap:   defaultMaxContextTokens,
 			wantScale: true,
 		},
 		{
@@ -270,14 +270,14 @@ func TestCompactionDisableMaxContextCapLayerMergeAndClone(t *testing.T) {
 			name:      "global disableMaxContextCap overridden by project disableMaxContextCap false",
 			global:    `{"compaction":{"disableMaxContextCap":true}}`,
 			project:   `{"compaction":{"disableMaxContextCap":false}}`,
-			wantCap:   128000,
+			wantCap:   defaultMaxContextTokens,
 			wantScale: true,
 		},
 		{
 			name:      "global disableMaxContextCap cleared by project disableMaxContextCap null",
 			global:    `{"compaction":{"disableMaxContextCap":true}}`,
 			project:   `{"compaction":{"disableMaxContextCap":null}}`,
-			wantCap:   128000,
+			wantCap:   defaultMaxContextTokens,
 			wantScale: true,
 		},
 		{

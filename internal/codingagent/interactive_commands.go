@@ -1055,6 +1055,9 @@ func (m *InteractiveMode) buildSlashContext(ctx context.Context) *SlashContext {
 			m.showLoadedResources(false, true)
 			// upstream: packages/coding-agent/src/modes/interactive/interactive-mode.ts:handleReloadCommand saves an implicit project trust, then reports a models.json error, before its status.
 			m.reloadSavedProjectTrust = m.maybeSaveImplicitProjectTrustAfterReload()
+			if m.opts.SettingsManager != nil {
+				m.showRuntimeDiagnostics(CollectSettingsDiagnostics(m.opts.SettingsManager))
+			}
 			m.showModelsJSONError()
 			return nil
 		},

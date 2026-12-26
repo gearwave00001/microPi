@@ -1036,8 +1036,8 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			Category:     1,
 			Label:        "Compaction context percent",
 			JSONKey:      "compaction.maxContextPercent",
-			Description:  "Auto-compact at % of model context window (0 = off; 1-100 lifts the 128k default cap).",
-			DefaultValue: "0",
+			Description:  "Auto-compact at % of model context window (default: 70%; 0 = full model window).",
+			DefaultValue: "70",
 			Kind:         upiSettingChoice,
 			Choices:      []string{"0", "50", "60", "70", "75", "80", "85", "90"},
 			Get: func() string {
@@ -1051,7 +1051,7 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 				}
 				return sm.SetCompactionMaxContextPercent(n)
 			},
-			Reset: func() error { return sm.SetCompactionMaxContextPercent(0) },
+			Reset: func() error { return sm.SetCompactionMaxContextPercent(70) },
 		},
 		{
 			ID:           "compaction-reserve",
@@ -1103,6 +1103,13 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			"Opt-in total token cap per session (0 = off; same as --max-tokens).",
 			0, []string{"0", "1000000", "2000000", "4000000", "8000000"},
 			"upi", "maxTokens",
+		),
+		extraIntChoiceItem(
+			"upi-token-meter-interval", 1,
+			"Per-turn resource meter interval", "upi.tokenMeterInterval",
+			"Append a 1-line context/token/cost/time meter to the model every N tool turns (1 = every turn, 0 = off).",
+			1, []string{"1", "5", "10", "0"},
+			"upi", "tokenMeterInterval",
 		),
 		{
 			ID:           "cache-warming",
@@ -1269,12 +1276,6 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			3, []string{"2", "3", "4", "5", "6", "7", "8"},
 			"workflows", "hydra", "defaultPeers",
 		),
-		extraBoolItem(
-			"wf-deep-critic", 3,
-			"/deep challenger critic pass", "workflows.deep.criticPass",
-			"Run an independent challenger critic before finalizing a /deep response.",
-			true, "workflows", "deep", "criticPass",
-		),
 		extraIntChoiceItem(
 			"wf-goal-duration", 3,
 			"/goal default max duration (min)", "workflows.goal.maxDurationMin",
@@ -1368,6 +1369,18 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			"Radiance local auto-discovery", "radiance.autoDiscover",
 			"Automatically probe local Radiance inference server (localhost) on startup.",
 			true, "radiance", "autoDiscover",
+		),
+		extraBoolItem(
+			"upi-loop-detector", 4,
+			"Stuck tool-call loop detector", "upi.loopDetector",
+			"Detect repeated identical tool calls/outputs or ping-pong loops with 1-shot nudge + hard stop.",
+			true, "upi", "loopDetector",
+		),
+		extraBoolItem(
+			"upi-turn-snapshots", 4,
+			"Per-turn workspace snapshots (/undo)", "upi.turnSnapshots",
+			"Checkpoint workspace files in a private shadow git repo before each turn so /undo can revert agent edits.",
+			true, "upi", "turnSnapshots",
 		),
 
 		// ==================== 6. INPUT & KEYS ====================

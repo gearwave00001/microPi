@@ -104,3 +104,35 @@ func TestShowRuntimeDiagnosticsRendersEachType(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigLoadWarningLinePersistsForBrokenSettingsAndModelsJSON(t *testing.T) {
+	dir := t.TempDir()
+	work := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte("{\"theme\": \"upi-dark\"\n \"defaultModel\": \"x\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "models.json"), []byte("{\"providers\": {\"local\": {\"baseUrl\": \"http://x\"\n \"apiKey\": \"k\"}}}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sm := NewSettingsManager(work, dir)
+	reg := NewModelRegistry(dir)
+	m := &InteractiveMode{opts: InteractiveModeOptions{SettingsManager: sm, ModelRegistry: reg}}
+
+	line := m.configLoadWarningLine()
+	if !strings.Contains(line, "settings.json") || !strings.Contains(line, "models.json") {
+		t.Fatalf("expected both settings.json and models.json in persistent warning line, got %q", line)
+	}
+
+	// Fixing both files and reloading clears the warning.
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"theme": "upi-dark"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "models.json"), []byte(`{"providers": {}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sm.Load()
+	reg.Refresh()
+	if got := m.configLoadWarningLine(); got != "" {
+		t.Fatalf("expected warning line cleared after valid reload, got %q", got)
+	}
+}

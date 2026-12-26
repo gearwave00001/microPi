@@ -451,7 +451,6 @@ func TestPlanAllowsReadOnlyDefineSubagent(t *testing.T) {
 	ctrl := forSession(sess, nil)
 
 	ctrl.startPlan("Design auth refactor")
-	ctrl.setDeepMode(true, false)
 
 	if blocked, reason := ctrl.checkPlanToolCall("define_subagent", map[string]any{
 		"name":          "security-reader",

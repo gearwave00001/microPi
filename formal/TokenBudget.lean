@@ -258,6 +258,34 @@ theorem thresh80_exact (total cap : Nat) :
     total ≥ 4 * (cap / 5) + (4 * (cap % 5) + 4) / 5 ↔ 5 * total ≥ 4 * cap := by
   omega
 
+/-! ## Per-turn resource meter emission invariants (`shouldEmitTokenMeter`) -/
+
+/-- Mirrors `shouldEmitTokenMeter(assistantMessages, interval, cap, warnedThisTurn)`
+in `coding/session_meter.go`. -/
+def shouldEmitTokenMeter (assistantMessages interval cap : Nat) (warnedThisTurn : Bool) : Bool :=
+  !warnedThisTurn && interval > 0 && assistantMessages > 0 &&
+    (assistantMessages % interval == 0 || (cap > 0 && assistantMessages == 3))
+
+theorem meter_never_duplicates_warning (msgs interval cap : Nat) :
+    shouldEmitTokenMeter msgs interval cap true = false := by
+  simp [shouldEmitTokenMeter]
+
+theorem meter_disabled_when_interval_zero (msgs cap : Nat) (warned : Bool) :
+    shouldEmitTokenMeter msgs 0 cap warned = false := by
+  simp [shouldEmitTokenMeter]
+
+theorem meter_never_emits_before_first_call (interval cap : Nat) (warned : Bool) :
+    shouldEmitTokenMeter 0 interval cap warned = false := by
+  simp [shouldEmitTokenMeter]
+
+theorem meter_every_turn_when_interval_one (msgs cap : Nat) (h : msgs > 0) :
+    shouldEmitTokenMeter msgs 1 cap false = true := by
+  simp [shouldEmitTokenMeter, h, Nat.mod_one]
+
+theorem meter_early_at_three_with_budget (interval cap : Nat) (hi : interval > 0) (hc : cap > 0) :
+    shouldEmitTokenMeter 3 interval cap false = true := by
+  simp [shouldEmitTokenMeter, hi, hc]
+
 end TokenBudget
 
 #print axioms TokenBudget.tokenBudgetStopped_disabled
@@ -273,3 +301,8 @@ end TokenBudget
 #print axioms TokenBudget.replaceInner_clears_stopped
 #print axioms TokenBudget.thresh90_exact
 #print axioms TokenBudget.thresh80_exact
+#print axioms TokenBudget.meter_never_duplicates_warning
+#print axioms TokenBudget.meter_disabled_when_interval_zero
+#print axioms TokenBudget.meter_never_emits_before_first_call
+#print axioms TokenBudget.meter_every_turn_when_interval_one
+#print axioms TokenBudget.meter_early_at_three_with_budget

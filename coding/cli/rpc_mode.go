@@ -362,6 +362,14 @@ func runRPCMode(ctx context.Context, flags Args, activePiglet *piglet.Piglet, re
 	// main.ts takes the startup diagnostics from the runtime and writes them to stderr before the mode runs (c47ad0432bb8); stdout carries the RPC protocol only.
 	if startup := rt.TakeUnreportedDiagnostics(); !resources.DiagnosticsReported {
 		codingagent.WriteDiagnosticsToStderr(startup)
+		if initial.Services != nil && initial.Services.Registry() != nil && initial.Services.Registry().ModelRegistry != nil {
+			if loadErr := initial.Services.Registry().ModelRegistry.LoadError(); loadErr != "" {
+				codingagent.WriteDiagnosticsToStderr([]codingagent.AgentSessionRuntimeDiagnostic{{
+					Type:    "error",
+					Message: "models.json error: " + loadErr,
+				}})
+			}
+		}
 	}
 	host.rt = rt
 	runRpcMode(withRPCModeOptions(ctx, rpcModeOptions{

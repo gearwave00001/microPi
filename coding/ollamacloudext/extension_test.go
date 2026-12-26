@@ -266,3 +266,17 @@ func TestFetchModelsPreservesBaselineAndStoredOnShowError(t *testing.T) {
 		t.Fatalf("extractContextLength = %d, want 262144 (first sorted *.context_length)", gotSorted)
 	}
 }
+
+func TestOllamaCloudDeepSeekV41SupportsMaxAndReasoningContent(t *testing.T) {
+	m := buildChatModel("deepseek-v4.1-flash", DefaultBaseURL, 1048576, true, true)
+	levels := ai.GetSupportedThinkingLevels(m)
+	if !slices.Contains(levels, ai.ThinkingXHigh) || !slices.Contains(levels, ai.ThinkingMax) {
+		t.Fatalf("expected xhigh and max in supported levels, got %v", levels)
+	}
+	if m.Capabilities.MaxThinking != ai.ThinkingLevelMax {
+		t.Fatalf("MaxThinking = %q, want %q", m.Capabilities.MaxThinking, ai.ThinkingLevelMax)
+	}
+	if m.ProviderMeta.Compat == nil || m.ProviderMeta.Compat.RequiresReasoningContentOnAssistantMessages == nil || !*m.ProviderMeta.Compat.RequiresReasoningContentOnAssistantMessages {
+		t.Fatalf("expected RequiresReasoningContentOnAssistantMessages=true for deepseek-v4.1-flash, got %+v", m.ProviderMeta.Compat)
+	}
+}

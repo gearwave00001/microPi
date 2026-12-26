@@ -139,14 +139,20 @@ func buildChatModel(id, baseURL string, contextWindow int, reasoning, vision boo
 		input = append(input, "image")
 	}
 	var maxThinking ai.ThinkingLevel
+	var thinkingMap ai.ThinkingLevelMap
 	if reasoning {
 		maxThinking = ai.ThinkingLevelHigh
+		if isDeepSeekV41ID(id) {
+			maxThinking = ai.ThinkingLevelMax
+			thinkingMap = deepSeekV41ThinkingMap()
+		}
 	}
 	return &ai.Model{
-		Type:        ai.ModelTypeChat,
-		ID:          id,
-		DisplayName: id,
-		Input:       input,
+		Type:             ai.ModelTypeChat,
+		ID:               id,
+		DisplayName:      id,
+		ThinkingLevelMap: thinkingMap,
+		Input:            input,
 		Capabilities: ai.ModelCapabilities{
 			MaxThinking:     maxThinking,
 			SupportsImages:  vision,
@@ -158,9 +164,37 @@ func buildChatModel(id, baseURL string, contextWindow int, reasoning, vision boo
 			ProviderID: ProviderID,
 			API:        ai.APIOpenAICompletions,
 			BaseURL:    baseURL,
-			Compat:     ollamaCloudCompat(reasoning),
+			Compat:     ollamaCloudCompat(id, reasoning),
 			Reasoning:  reasoning,
 		},
+	}
+}
+
+func isDeepSeekV4ID(id string) bool {
+	lower := strings.ToLower(id)
+	return strings.Contains(lower, "deepseek-v4") || strings.Contains(lower, "deepseek-v4p")
+}
+
+func isDeepSeekV41ID(id string) bool {
+	lower := strings.ToLower(id)
+	return strings.Contains(lower, "deepseek-v4.1") || strings.Contains(lower, "deepseek-v4p1")
+}
+
+func deepSeekV41ThinkingMap() ai.ThinkingLevelMap {
+	off := "none"
+	low := "low"
+	med := "medium"
+	high := "high"
+	xhigh := "xhigh"
+	maxLvl := "max"
+	return ai.ThinkingLevelMap{
+		ai.ThinkingOff:     &off,
+		ai.ThinkingMinimal: nil,
+		ai.ThinkingLow:     &low,
+		ai.ThinkingMedium:  &med,
+		ai.ThinkingHigh:    &high,
+		ai.ThinkingXHigh:   &xhigh,
+		ai.ThinkingMax:     &maxLvl,
 	}
 }
 
@@ -168,8 +202,8 @@ func buildChatModel(id, baseURL string, contextWindow int, reasoning, vision boo
 // matching Ollama Cloud's /v1/chat/completions surface (no store, no developer
 // role, no strict structured-output schema, max_tokens, reasoning_effort for
 // thinking models).
-func ollamaCloudCompat(reasoning bool) *ai.ModelCompat {
-	return &ai.ModelCompat{
+func ollamaCloudCompat(id string, reasoning bool) *ai.ModelCompat {
+	compat := &ai.ModelCompat{
 		SupportsStore:            new(false),
 		SupportsDeveloperRole:    new(false),
 		SupportsReasoningEffort:  new(reasoning),
@@ -178,6 +212,10 @@ func ollamaCloudCompat(reasoning bool) *ai.ModelCompat {
 		SupportsStrictMode:       new(false),
 		MaxTokensField:           "max_tokens",
 	}
+	if reasoning && isDeepSeekV4ID(id) {
+		compat.RequiresReasoningContentOnAssistantMessages = new(true)
+	}
+	return compat
 }
 
 func apiRootFromBaseURL(baseURL string) string {

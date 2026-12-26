@@ -84,22 +84,30 @@ func TestFormatTokenMeterLine(t *testing.T) {
 		},
 	}
 
-	gotNoCap := formatTokenMeterLine(stats, 0)
-	wantNoCap := "[µPi meter: 15 API calls | total 1.42M tok (in 110.2k, out 28.4k, cache_read 1.28M, cache_write 2.0k) | ctx 42k/262k]"
+	gotNoCap := formatTokenMeterLine(stats, 0, 0)
+	wantNoCap := "[µPi meter: 15 API calls | total 1.42M tok (in 110.2k, out 28.4k, cache_read 1.28M, cache_write 2.0k) | ctx 42k/262k (16%)]"
 	if gotNoCap != wantNoCap {
 		t.Errorf("without cap:\ngot:  %q\nwant: %q", gotNoCap, wantNoCap)
 	}
 
-	gotWithCap := formatTokenMeterLine(stats, 4_000_000)
-	wantWithCap := "[µPi meter: 15 API calls | total 1.42M / 4.00M tok (35.5% of budget) (in 110.2k, out 28.4k, cache_read 1.28M, cache_write 2.0k) | ctx 42k/262k]"
+	gotWithCap := formatTokenMeterLine(stats, 4_000_000, 0)
+	wantWithCap := "[µPi meter: 15 API calls | total 1.42M / 4.00M tok (35.5% of budget) (in 110.2k, out 28.4k, cache_read 1.28M, cache_write 2.0k) | ctx 42k/262k (16%)]"
 	if gotWithCap != wantWithCap {
 		t.Errorf("with cap:\ngot:  %q\nwant: %q", gotWithCap, wantWithCap)
+	}
+
+	statsWithCost := stats
+	statsWithCost.Cost = 0.042
+	gotWithCostAndTime := formatTokenMeterLine(statsWithCost, 0, 72*time.Second)
+	wantWithCostAndTime := "[µPi meter: 15 API calls | total 1.42M tok (in 110.2k, out 28.4k, cache_read 1.28M, cache_write 2.0k) | $0.042 | ctx 42k/262k (16%) | 1m12s]"
+	if gotWithCostAndTime != wantWithCostAndTime {
+		t.Errorf("with cost+time:\ngot:  %q\nwant: %q", gotWithCostAndTime, wantWithCostAndTime)
 	}
 
 	statsNoCtx := stats
 	statsNoCtx.AssistantMessages = 1
 	statsNoCtx.ContextUsage = nil
-	gotNoCtx := formatTokenMeterLine(statsNoCtx, 0)
+	gotNoCtx := formatTokenMeterLine(statsNoCtx, 0, 0)
 	if strings.Contains(gotNoCtx, "ctx") {
 		t.Errorf("expected ctx omitted when ContextUsage is nil, got %q", gotNoCtx)
 	}
@@ -109,7 +117,7 @@ func TestFormatTokenMeterLine(t *testing.T) {
 
 	statsNilTok := stats
 	statsNilTok.ContextUsage = &SessionContextUsage{Tokens: nil, ContextWindow: 128_000}
-	gotNilTok := formatTokenMeterLine(statsNilTok, 0)
+	gotNilTok := formatTokenMeterLine(statsNilTok, 0, 0)
 	if strings.Contains(gotNilTok, "ctx") {
 		t.Errorf("expected ctx omitted when ContextUsage.Tokens is nil, got %q", gotNilTok)
 	}
@@ -189,8 +197,8 @@ func TestSessionMeterDefaultUnlimited(t *testing.T) {
 		t.Fatalf("model calls = %d, want 6", got)
 	}
 	meterMsgs := customTypes(h, TokenMeterMessageType)
-	if len(meterMsgs) != 1 {
-		t.Fatalf("token-meter messages = %d, want 1 (at turn 5); all custom=%v", len(meterMsgs), customTypes(h, ""))
+	if len(meterMsgs) != 5 {
+		t.Fatalf("token-meter messages = %d, want 5 (default every-turn interval=1); all custom=%v", len(meterMsgs), customTypes(h, ""))
 	}
 	if budgetMsgs := customTypes(h, TokenBudgetMessageType); len(budgetMsgs) != 0 {
 		t.Fatalf("token-budget messages = %d, want 0 when MaxTokens==0", len(budgetMsgs))
@@ -211,6 +219,51 @@ func TestSessionMeterDefaultUnlimited(t *testing.T) {
 	if last := lastAssistant(h); last == nil || last.StopReason != ai.StopReasonStop {
 		t.Fatalf("last assistant = %+v, want StopReasonStop", last)
 	}
+}
+
+func TestSessionMeterConfigurableIntervals(t *testing.T) {
+	tool := meterDummyTool{name: "noop"}
+	t.Run("every 5 turns", func(t *testing.T) {
+		h := newRecoveryHarness(t, harnessOptions{tools: []agent.AgentTool{tool}},
+			meterToolCall("c1", "noop", 100, 20, 0, 0),
+			meterToolCall("c2", "noop", 100, 20, 0, 0),
+			meterToolCall("c3", "noop", 100, 20, 0, 0),
+			meterToolCall("c4", "noop", 100, 20, 0, 0),
+			meterToolCall("c5", "noop", 100, 20, 0, 0),
+			meterReply("all done", 100, 20),
+		)
+		h.session.SetTokenMeterInterval(5)
+		promptHarness(t, h, "run 5 tools")
+		if got := len(customTypes(h, TokenMeterMessageType)); got != 1 {
+			t.Fatalf("interval=5: token-meter messages = %d, want 1", got)
+		}
+	})
+	t.Run("disabled interval 0", func(t *testing.T) {
+		h := newRecoveryHarness(t, harnessOptions{tools: []agent.AgentTool{tool}},
+			meterToolCall("c1", "noop", 100, 20, 0, 0),
+			meterToolCall("c2", "noop", 100, 20, 0, 0),
+			meterReply("all done", 100, 20),
+		)
+		h.session.SetTokenMeterInterval(0)
+		promptHarness(t, h, "run 2 tools")
+		if got := len(customTypes(h, TokenMeterMessageType)); got != 0 {
+			t.Fatalf("interval=0: token-meter messages = %d, want 0", got)
+		}
+	})
+	t.Run("env MICROPI_TOKEN_METER_INTERVAL", func(t *testing.T) {
+		t.Setenv("MICROPI_TOKEN_METER_INTERVAL", "2")
+		h := newRecoveryHarness(t, harnessOptions{tools: []agent.AgentTool{tool}},
+			meterToolCall("c1", "noop", 100, 20, 0, 0),
+			meterToolCall("c2", "noop", 100, 20, 0, 0),
+			meterToolCall("c3", "noop", 100, 20, 0, 0),
+			meterToolCall("c4", "noop", 100, 20, 0, 0),
+			meterReply("all done", 100, 20),
+		)
+		promptHarness(t, h, "run 4 tools")
+		if got := len(customTypes(h, TokenMeterMessageType)); got != 2 {
+			t.Fatalf("env interval=2: token-meter messages = %d, want 2", got)
+		}
+	})
 }
 
 func TestSessionMeterZeroUsageAndFinalTurnEmitNothing(t *testing.T) {
@@ -279,8 +332,8 @@ func TestSessionMeterBudgetWarningsAndHardStop(t *testing.T) {
 		}
 	}
 
-	if len(meterContents) != 1 || !strings.Contains(meterContents[0], "3 API calls | total 600 / 1.0k tok (60.0% of budget)") {
-		t.Fatalf("meterContents = %v, want 1 early meter at 3 calls / 60.0%%", meterContents)
+	if len(meterContents) != 3 || !strings.Contains(meterContents[2], "3 API calls | total 600 / 1.0k tok (60.0% of budget)") {
+		t.Fatalf("meterContents = %v, want 3 per-turn meters (calls 1-3, no duplicate on warning turns 4-5)", meterContents)
 	}
 	if len(softWarnings) != 2 {
 		t.Fatalf("softWarnings = %v, want 2 (80%% and 90%%)", softWarnings)

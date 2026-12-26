@@ -209,13 +209,18 @@ func getCompactionTokenSetting(settings *CompactionSettingsJSON, field, provider
 	return result, nil
 }
 
-// defaultMaxContextTokens is the maxContextTokens that applies while neither reserveTokens nor maxContextTokens is set (µPi
-// settings-defaults.ts SETTINGS_DEFAULTS.compaction.maxContextTokens).
-const defaultMaxContextTokens = 128000
+// defaultMaxContextTokens is 0 (no fixed token ceiling by default; auto-compaction
+// defaults to defaultMaxContextPercent = 70% of the active model's context window).
+const defaultMaxContextTokens = 0
 
-// getCompactionMaxContextTokens resolves compaction.maxContextTokens for the model through its override, the ordinary setting, then the
-// default, which gives way to an explicit reserveTokens: that asks for a threshold of its own. 0 is no cap. µPi (710e4993,
-// settings-manager.ts getCompactionSettings, getExplicitCompactionSetting with the range 1 to Number.MAX_SAFE_INTEGER).
+// defaultMaxContextPercent is the default auto-compaction threshold as a percentage
+// of the active model's context window while neither maxContextTokens, maxContextPercent,
+// reserveTokens, nor disableMaxContextCap is explicitly set.
+const defaultMaxContextPercent = 70
+
+// getCompactionMaxContextTokens resolves compaction.maxContextTokens for the model through
+// its override, the ordinary setting, then the default (0 = no fixed token cap; percent
+// default applies instead).
 func getCompactionMaxContextTokens(settings *CompactionSettingsJSON, provider, id string) (int, error) {
 	if settings == nil {
 		return defaultMaxContextTokens, nil
@@ -237,23 +242,35 @@ func getCompactionMaxContextTokens(settings *CompactionSettingsJSON, provider, i
 	return defaultMaxContextTokens, nil
 }
 
-// getCompactionMaxContextPercent resolves compaction.maxContextPercent (1..100, or 0 when unset).
-// µPi: lets users configure auto-compaction as a percentage of the active model's context window.
+// getCompactionMaxContextPercent resolves compaction.maxContextPercent (1..100, or 0 when disabled).
+// Defaults to 70% of the active model's context window unless maxContextTokens, reserveTokens,
+// or disableMaxContextCap is explicitly configured.
 func getCompactionMaxContextPercent(settings *CompactionSettingsJSON, provider, id string) (int, error) {
 	if settings == nil {
-		return 0, nil
+		return defaultMaxContextPercent, nil
 	}
 	explicit, err := explicitCompactionRangeSetting(settings, "maxContextPercent", settings.MaxContextPercent, provider, id)
 	if err != nil {
 		return 0, err
 	}
-	if explicit == nil {
+	if explicit != nil {
+		if *explicit < 1 || *explicit > 100 {
+			return 0, fmt.Errorf("Invalid compaction.maxContextPercent setting: %s. Expected an integer from 1 to 100.", compactionNumberText(*explicit))
+		}
+		return int(*explicit), nil
+	}
+	// If the user explicitly disabled the cap or configured an explicit token cap / reserveTokens,
+	// do not apply the 70% default on top.
+	if settings.DisableMaxContextCap != nil && *settings.DisableMaxContextCap {
 		return 0, nil
 	}
-	if *explicit < 1 || *explicit > 100 {
-		return 0, fmt.Errorf("Invalid compaction.maxContextPercent setting: %s. Expected an integer from 1 to 100.", compactionNumberText(*explicit))
+	if explicitTokens, err := explicitCompactionRangeSetting(settings, "maxContextTokens", settings.MaxContextTokens, provider, id); err == nil && explicitTokens != nil {
+		return 0, nil
 	}
-	return int(*explicit), nil
+	if explicitCompactionReserve(settings, provider, id) {
+		return 0, nil
+	}
+	return defaultMaxContextPercent, nil
 }
 
 // explicitCompactionMaxContextPercent reports whether maxContextPercent is set for the model,

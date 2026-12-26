@@ -8,7 +8,6 @@ import (
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding"
-	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/coding/extension/extensiontest"
 )
 
@@ -192,18 +191,6 @@ func TestHydraSnapshotStatusPillAndAction(t *testing.T) {
 	}
 }
 
-func TestHydraDeepCriticExempt(t *testing.T) {
-	if !isDeepCriticExemptMode("hydra") {
-		t.Fatalf("expected isDeepCriticExemptMode(\"hydra\") == true")
-	}
-	c := &Controller{subscribers: make(map[int]func(coding.WorkflowSnapshot))}
-	c.startHydra("AI chip benchmarks", 3)
-	c.setDeepMode(true, false)
-	if dm := c.deepContextMessage(); strings.Contains(dm, "independent challenger critic") {
-		t.Fatalf("deepContextMessage should omit challenger critic line while /hydra is active: %q", dm)
-	}
-}
-
 func TestHydraStopCommandWhenInactive(t *testing.T) {
 	pi := extensiontest.NewFake()
 	registerHydraCommand(pi)
@@ -246,106 +233,5 @@ func TestHydraStopCommandWhenInactive(t *testing.T) {
 	ui.mu.Unlock()
 	if len(notices) != 2 || notices[1] != "Exited /hydra research mode." {
 		t.Fatalf("expected active stop notice %q, got %v", "Exited /hydra research mode.", notices)
-	}
-}
-
-func TestDeepBeforeSettleCleansUpOnAbortAndExemptWorkflow(t *testing.T) {
-	c := &Controller{subscribers: make(map[int]func(coding.WorkflowSnapshot))}
-	notified := 0
-	c.Subscribe(func(coding.WorkflowSnapshot) { notified++ })
-
-	// 1. Aborted turn in persistent /deep on + /hydra must reset deepPhase & deepCriticDone and notify.
-	c.startHydra("Fusion milestones", 3)
-	c.setDeepMode(true, false)
-	c.mu.Lock()
-	c.deepPhase = "analyzing"
-	c.deepCriticDone = true
-	c.mu.Unlock()
-	beforeNotify := notified
-
-	_, cont := c.onDeepBeforeSettle(context.Background(), &extension.AgentBeforeSettleEvent{
-		Outcome: extension.AgentActivityAborted,
-	})
-	if cont {
-		t.Fatalf("expected cont=false on aborted turn")
-	}
-	snap := c.Snapshot()
-	if snap.DeepPhase != "" {
-		t.Fatalf("expected DeepPhase cleared on abort, got %q", snap.DeepPhase)
-	}
-	c.mu.Lock()
-	criticDone := c.deepCriticDone
-	c.mu.Unlock()
-	if criticDone {
-		t.Fatalf("expected deepCriticDone reset to false on abort")
-	}
-	if notified <= beforeNotify {
-		t.Fatalf("expected subscriber notification on abort cleanup")
-	}
-
-	// 2. Aborted turn in single-shot /deep must disable deep mode completely.
-	c.setDeepMode(true, true)
-	_, cont = c.onDeepBeforeSettle(context.Background(), &extension.AgentBeforeSettleEvent{
-		Outcome: extension.AgentActivityError,
-	})
-	if cont {
-		t.Fatalf("expected cont=false on error turn")
-	}
-	if c.Snapshot().DeepReasoning {
-		t.Fatalf("expected single-shot DeepReasoning cleared on error turn")
-	}
-
-	// 3. Completed turn while /hydra is active must skip critic but still clear single-shot / deepPhase.
-	c.setDeepMode(true, true)
-	_, cont = c.onDeepBeforeSettle(context.Background(), &extension.AgentBeforeSettleEvent{
-		Outcome: extension.AgentActivityCompleted,
-	})
-	if cont {
-		t.Fatalf("expected cont=false when /hydra is active")
-	}
-	if c.Snapshot().DeepReasoning {
-		t.Fatalf("expected single-shot DeepReasoning cleared after /hydra turn")
-	}
-}
-
-func TestDeepCommandPreservesStateWhenAlreadyActive(t *testing.T) {
-	pi := extensiontest.NewFake()
-	registerDeepCommand(pi)
-	ui := newFakeAskUI()
-	sess, _ := newWorkflowTestSession(t, func(_ ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
-		return []ai.AssistantContentBlock{ai.TextContent{Text: "ok"}}
-	}, ui, nil)
-	ctrl := forSession(sess, pi)
-	defer releaseSession(sess)
-	ctrl.rememberUI(ui)
-
-	var handler func(context.Context, string) error
-	for _, call := range pi.RegisterCommandCalls {
-		if call.Name == "deep" {
-			handler = call.Options.Handler
-			break
-		}
-	}
-	if handler == nil {
-		t.Fatalf("deep command not registered")
-	}
-
-	// Simulate an already-active persistent /deep on with deepCriticDone=true and deepPhase="refining".
-	ctrl.setDeepMode(true, false)
-	ctrl.mu.Lock()
-	ctrl.deepCriticDone = true
-	ctrl.deepPhase = "refining"
-	ctrl.mu.Unlock()
-
-	if err := handler(sessionTestCtx(sess), "follow-up question"); err != nil {
-		t.Fatalf("/deep <prompt> returned error: %v", err)
-	}
-	ctrl.mu.Lock()
-	criticDone := ctrl.deepCriticDone
-	phase := ctrl.deepPhase
-	singleShot := ctrl.deepSingleShot
-	ctrl.mu.Unlock()
-	if !criticDone || phase != "refining" || singleShot {
-		t.Fatalf("expected existing deep state preserved, got criticDone=%v phase=%q singleShot=%v", criticDone, phase, singleShot)
 	}
 }
