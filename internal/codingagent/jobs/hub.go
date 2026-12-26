@@ -139,6 +139,7 @@ func (m *Manager) SendMessage(from, to, body string) (HubMessage, error) {
 		m.appendMessageLocked(msg)
 		var snap Job
 		var waiters []*waiterEntry
+		var wakeWaiters []*waiterEntry
 		if sender != nil {
 			prefix := fmt.Sprintf("Message from %s", sender.ID)
 			if sender.Role != "" {
@@ -157,6 +158,11 @@ func (m *Manager) SendMessage(from, to, body string) (HubMessage, error) {
 			// whose audience includes it are signaled (hub-wide legacy waiters still see it).
 			waiters = m.waitersForJobLocked(sender)
 		}
+		for w := range m.waiters {
+			if w.wakeOnly && w.owner == "" {
+				wakeWaiters = append(wakeWaiters, w)
+			}
+		}
 		lis := m.copyListenersLocked()
 		m.mu.Unlock()
 
@@ -169,6 +175,9 @@ func (m *Manager) SendMessage(from, to, body string) (HubMessage, error) {
 		}
 		if len(waiters) > 0 {
 			notifyWaiters(waiters, OutcomeEnded)
+		}
+		if len(wakeWaiters) > 0 {
+			notifyWaiters(wakeWaiters, OutcomeWoken)
 		}
 		return msg, nil
 	}

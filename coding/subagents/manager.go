@@ -43,8 +43,9 @@ type InvokeSpec struct {
 	ParentID     string `json:"-"`
 	Depth        int    `json:"-"`
 	KeepWorktree bool   `json:"-"`
-	SilentParent bool   `json:"-"` // when true (e.g. internal InvokeAndWait), skip automatic parent JobReporter steer
-	OneShot      bool   `json:"-"` // when true, close the child actor cleanly after its first turn settles
+	SilentParent    bool   `json:"-"` // when true (e.g. internal InvokeAndWait), skip automatic parent JobReporter steer
+	InterruptOnWake bool   `json:"-"` // when true (invoke_subagent wait: true), return early if a user/hub message wakes the caller
+	OneShot         bool   `json:"-"` // when true, close the child actor cleanly after its first turn settles
 	CWD          string `json:"-"` // optional explicit working directory override (e.g. verifier auditing a worktree)
 	// Verdict makes the subagent a judge: it gets the verdict tool, its turn ends with a recorded pass/fail
 	// decision, and InvokeAndWait returns that decision as InvokeResult.Verdict.
@@ -67,6 +68,7 @@ type InvokeResult struct {
 	WorktreeBranch string `json:"worktreeBranch,omitempty"`
 	TranscriptPath string `json:"transcriptPath,omitempty"`
 	Status         string `json:"status"`
+	Interrupted    bool   `json:"interrupted,omitempty"`
 	Output         string `json:"output,omitempty"`
 	Error          string `json:"error,omitempty"`
 	// Verdict is the decision a judge (InvokeSpec.Verdict) recorded in its first turn; nil when it recorded none.
@@ -1985,8 +1987,22 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 	}, inst, nil
 }
 
-// InvokeAndWait launches a subagent and blocks until its first turn settles (idle/done/failed/killed) or ctx cancels.
+// InvokeAndWait launches a subagent and blocks until its first turn settles (idle/done/failed/killed),
+// an incoming message wakes the caller (when spec.InterruptOnWake is true), or ctx cancels.
 func (m *Manager) InvokeAndWait(ctx context.Context, spec InvokeSpec) (InvokeResult, error) {
+	// Register wake listener before m.invoke so a message arriving during worktree/session
+	// setup is never missed before we enter the select below.
+	var wakeCh <-chan struct{}
+	if spec.InterruptOnWake && m.hub != nil {
+		owner := spec.ParentID
+		if owner == jobs.RootAgentID {
+			owner = ""
+		}
+		var unregister func()
+		wakeCh, unregister = m.hub.RegisterWake(owner)
+		defer unregister()
+	}
+
 	res, inst, err := m.invoke(ctx, spec)
 	if err != nil {
 		return res, err
@@ -2001,6 +2017,29 @@ func (m *Manager) InvokeAndWait(ctx context.Context, spec InvokeSpec) (InvokeRes
 	select {
 	case <-waitCh:
 	case <-inst.done:
+	case <-wakeCh:
+		inst.mu.Lock()
+		select {
+		case <-waitCh:
+			res.Output = inst.lastOutput
+			res.Error = inst.lastErr
+			res.Verdict = inst.lastVerdict
+			res.VerdictNudges = inst.lastNudges
+			inst.mu.Unlock()
+			if job, ok := m.hub.Get(res.ID); ok {
+				res.Status = string(job.Status)
+			}
+		default:
+			// Leave the subagent running in the background and re-enable parent notification
+			// so its eventual completion is reported to the caller.
+			inst.silentParent = false
+			res.Output = inst.lastOutput
+			res.Error = inst.lastErr
+			res.Interrupted = true
+			res.Status = string(jobs.StatusRunning)
+			inst.mu.Unlock()
+		}
+		return res, nil
 	case <-ctx.Done():
 		m.Kill(res.ID)
 		return res, ctx.Err()
@@ -2864,11 +2903,12 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 		// and empty final text so parent orchestrators never stall waiting for a silent worker.
 		inst.mu.Lock()
 		suppressed = inst.suppressParentNotify
+		silentParent := inst.silentParent
 		inst.mu.Unlock()
 		if suppressed {
 			return false
 		}
-		if notifyOnFinish && !inst.silentParent {
+		if notifyOnFinish && !silentParent {
 			reportBody := reply
 			if reportBody == "" && turnErr != "" {
 				reportBody = "Error: " + turnErr

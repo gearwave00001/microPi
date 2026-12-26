@@ -46,9 +46,10 @@ type MigrateResult struct {
 	NewID     string `json:"newId"`
 	Host      string `json:"host,omitempty"`
 	Model     string `json:"model,omitempty"`
-	Compacted bool   `json:"compacted"`
-	Status    string `json:"status"`
-	Output    string `json:"output,omitempty"`
+	Compacted   bool   `json:"compacted"`
+	Status      string `json:"status"`
+	Interrupted bool   `json:"interrupted,omitempty"`
+	Output      string `json:"output,omitempty"`
 	Error     string `json:"error,omitempty"`
 }
 
@@ -473,6 +474,7 @@ func (m *Manager) Migrate(ctx context.Context, spec MigrateSpec) (MigrateResult,
 		ParentID:            prevParent,
 		Depth:               prevDepth,
 		SilentParent:        spec.Wait,
+		InterruptOnWake:     spec.Wait,
 		Verdict:             prevVerdictTool,
 		reuseWorktreePath:   reuseWTPath,
 		reuseWorktreeBranch: reuseWTBranch,
@@ -498,9 +500,10 @@ func (m *Manager) Migrate(ctx context.Context, spec MigrateSpec) (MigrateResult,
 		NewID:     invRes.ID,
 		Host:      invRes.Host,
 		Model:     invRes.Model,
-		Compacted: compacted,
-		Status:    invRes.Status,
-		Output:    invRes.Output,
+		Compacted:   compacted,
+		Status:      invRes.Status,
+		Interrupted: invRes.Interrupted,
+		Output:      invRes.Output,
 		Error:     invRes.Error,
 	}, nil
 }
