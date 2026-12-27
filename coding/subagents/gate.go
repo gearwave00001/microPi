@@ -206,10 +206,35 @@ func (g *Gate) selectWorkerLocked(workers []RouteSpec, active map[string]int) in
 	return best
 }
 
+// AcquireWorkerAllowlist reserves a worker slot on one of the allowed
+// routes only, using the same strategy (fewest active / utilization /
+// most-free) over the allowlist. Routes outside the allowlist are never
+// picked, even when idle — an allowlist is a hard boundary, not a
+// preference. The allowlist order is preserved for tie-breaking.
+func (g *Gate) AcquireWorkerAllowlist(runID string, attempt int, provider string, allowed []RouteSpec) (*Lease, error) {
+	return g.acquireWorkerFiltered(runID, attempt, provider, allowed)
+}
+
 func (g *Gate) AcquireWorker(runID string, attempt int, provider string) (*Lease, error) {
+	return g.acquireWorkerFiltered(runID, attempt, provider, nil)
+}
+
+func (g *Gate) acquireWorkerFiltered(runID string, attempt int, provider string, allowed []RouteSpec) (*Lease, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	workers := g.workerRoutes()
+	if len(allowed) > 0 {
+		// Preserve allowlist order; use the gate's canonical route specs
+		// and skip the lead route — an allowlist of only non-worker
+		// routes is an empty candidate set below.
+		filtered := make([]RouteSpec, 0, len(allowed))
+		for _, r := range allowed {
+			if canonical, ok := g.Route(r.Name); ok && r.Name != g.leadRoute {
+				filtered = append(filtered, canonical)
+			}
+		}
+		workers = filtered
+	}
 	if provider != "" {
 		filtered := workers[:0:0]
 		for _, r := range workers {

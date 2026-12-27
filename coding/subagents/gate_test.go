@@ -418,3 +418,46 @@ func TestGateUncappedBypass(t *testing.T) {
 		t.Fatalf("local active = %d, want 1", g.Active("local"))
 	}
 }
+func TestGateAllowlistNeverPicksExcludedRoute(t *testing.T) {
+	g := NewGate(gateCfg([]RouteSpec{
+		hardRoute("ws222", 2), hardRoute("ws224", 4), hardRoute("ws226", 2), hardRoute("ws227", 4),
+	}, "ws227", 2, 20))
+	allowed := []RouteSpec{hardRoute("ws222", 2), hardRoute("ws226", 2)}
+	seen := map[string]int{}
+	for i := 0; i < 4; i++ {
+		lease, err := g.AcquireWorkerAllowlist("run", i+1, "", allowed)
+		if err != nil {
+			t.Fatalf("acquire %d: %v", i, err)
+		}
+		if lease.RouteName == "ws224" || lease.RouteName == "ws227" {
+			t.Fatalf("acquire %d landed on excluded route %s", i, lease.RouteName)
+		}
+		seen[lease.RouteName]++
+	}
+	if seen["ws222"] != 2 || seen["ws226"] != 2 {
+		t.Fatalf("allowlist distribution = %v, want 2 each on ws222/ws226", seen)
+	}
+	// Both allowlisted routes are full; ws224 still has capacity but is
+	// outside the allowlist, so this must fail rather than spill over.
+	if _, err := g.AcquireWorkerAllowlist("run", 5, "", allowed); !errors.Is(err, ErrNoCapacity) {
+		t.Fatalf("full allowlist err = %v, want ErrNoCapacity", err)
+	}
+}
+
+func TestGateAllowlistIntersectsProviderFilter(t *testing.T) {
+	g := NewGate(gateCfg([]RouteSpec{
+		hardRoute("ws222", 4), hardRoute("ws224", 4), hardRoute("ws226", 4), hardRoute("ws227", 4),
+	}, "ws227", 2, 20))
+	allowed := []RouteSpec{hardRoute("ws222", 4), hardRoute("ws226", 4)}
+	lease, err := g.AcquireWorkerAllowlist("run", 1, "ws226", allowed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lease.RouteName != "ws226" {
+		t.Fatalf("route = %s, want ws226 (provider filter within allowlist)", lease.RouteName)
+	}
+	// Provider with no route inside the allowlist is an error, not a spill.
+	if _, err := g.AcquireWorkerAllowlist("run", 2, "ws224", allowed); err == nil {
+		t.Fatal("expected error when provider has no route in allowlist")
+	}
+}

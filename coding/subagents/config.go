@@ -93,10 +93,17 @@ func (g CapacityGateConfig) LeadSubagentMaxOrDefault() int {
 }
 
 // RoleOverride customizes model, route, and thinking level for a specific role in settings.json.
+// RoleOverride steers one role's placement. Routes is a single array for
+// both cases: one element pins the role to that route; several form an
+// allowlist (placement picks the fewest-active route among them, never
+// spilling outside). It takes precedence over Model when the gate is on.
+// Web, when true, grants the role web_search/web_fetch (builtin:websearch)
+// even for non-fork children; off by default.
 type RoleOverride struct {
-	Model         string `json:"model,omitempty"`
-	Route         string `json:"route,omitempty"` // capacity-gate route name; takes precedence over Model when the gate is on
-	ThinkingLevel string `json:"thinkingLevel,omitempty"`
+	Model         string   `json:"model,omitempty"`
+	Routes        []string `json:"routes,omitempty"`
+	ThinkingLevel string   `json:"thinkingLevel,omitempty"`
+	Web           bool     `json:"web,omitempty"`
 }
 
 // Config holds user/project settings under the top-level "subagents" key in settings.json.
@@ -267,6 +274,7 @@ type RoleSpec struct {
 	EnableWrite     bool     `json:"enableWrite"`
 	EnableSubagents bool     `json:"enableSubagents"`
 	EnableMCP       bool     `json:"enableMcp"`
+	EnableWebSearch bool     `json:"enableWebSearch"`
 	ReadOnlyBash    bool     `json:"readOnlyBash"`
 	AllowTestBash   bool     `json:"allowTestBash"`
 	Tools           []string `json:"tools,omitempty"`
@@ -496,6 +504,8 @@ func parseMarkdownRole(filename, content string) (RoleSpec, bool) {
 					spec.EnableSubagents = parseBoolString(v)
 				case "mcp", "enablemcp", "enable_mcp_tools":
 					spec.EnableMCP = parseBoolString(v)
+				case "web", "enableweb", "enable_web_search":
+					spec.EnableWebSearch = parseBoolString(v)
 				case "allowtestbash", "allow_test_bash":
 					spec.AllowTestBash = parseBoolString(v)
 					if spec.AllowTestBash {

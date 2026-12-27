@@ -188,6 +188,7 @@ func rootDefineTool() extension.ToolDefinition {
 				"enable_write_tools": { "type": "boolean", "description": "Allow edit/write/bash mutations." },
 				"enable_subagent_tools": { "type": "boolean", "description": "Allow spawning child subagents." },
 				"enable_mcp_tools": { "type": "boolean", "description": "Allow MCP tools." },
+				"enable_web_search": { "type": "boolean", "description": "Grant web_search/web_fetch (builtin:websearch) even for non-fork children. Off by default." },
 				"model": { "type": "string", "description": "Optional default model or tier (fast|balanced|strong|inherit)." },
 				"thinking_level": { "type": "string", "description": "Optional default thinking level." }
 			},
@@ -480,6 +481,7 @@ func (m *Manager) executeDefine(args json.RawMessage) (extension.AgentToolResult
 		EnableWrite     bool   `json:"enable_write_tools"`
 		EnableSubagents bool   `json:"enable_subagent_tools"`
 		EnableMCP       bool   `json:"enable_mcp_tools"`
+		EnableWebSearch bool   `json:"enable_web_search"`
 		Model           string `json:"model"`
 		ThinkingLevel   string `json:"thinking_level"`
 	}
@@ -493,6 +495,7 @@ func (m *Manager) executeDefine(args json.RawMessage) (extension.AgentToolResult
 		EnableWrite:     input.EnableWrite,
 		EnableSubagents: input.EnableSubagents,
 		EnableMCP:       input.EnableMCP,
+		EnableWebSearch: input.EnableWebSearch,
 		ReadOnlyBash:    !input.EnableWrite,
 		Model:           input.Model,
 		ThinkingLevel:   input.ThinkingLevel,

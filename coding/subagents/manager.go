@@ -18,6 +18,7 @@ import (
 	"github.com/MichaelKinsy/PiG/coding"
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/coding/extension/builtin"
+	"github.com/MichaelKinsy/PiG/coding/websearchext"
 	"github.com/MichaelKinsy/PiG/internal/codingagent"
 	"github.com/MichaelKinsy/PiG/internal/codingagent/jobs"
 	"github.com/MichaelKinsy/PiG/internal/codingagent/remote"
@@ -245,10 +246,13 @@ func (m *Manager) resolveGateRoute(cfg Config, spec InvokeSpec) (RouteSpec, bool
 			return route, true, nil
 		}
 	}
-	if ov, ok := cfg.Roles[strings.ToLower(strings.TrimSpace(spec.TypeName))]; ok && strings.TrimSpace(ov.Route) != "" {
-		route, ok := m.gate.Route(strings.TrimSpace(ov.Route))
+	if ov, ok := cfg.Roles[strings.ToLower(strings.TrimSpace(spec.TypeName))]; ok && len(ov.Routes) == 1 {
+		// Single-element routes array = a pin. Multi-element arrays are
+		// allowlists handled by gateAcquireForSpec; report as unpinned
+		// here so callers fall through to the allowlist path.
+		route, ok := m.gate.Route(strings.TrimSpace(ov.Routes[0]))
 		if !ok {
-			return RouteSpec{}, false, fmt.Errorf("capacity gate: role %q references unknown route %q", spec.TypeName, ov.Route)
+			return RouteSpec{}, false, fmt.Errorf("capacity gate: role %q references unknown route %q", spec.TypeName, ov.Routes[0])
 		}
 		return route, true, nil
 	}
@@ -288,9 +292,61 @@ func gateRequiredProvider(cfg Config, spec InvokeSpec) string {
 	return ""
 }
 
-// gateAcquireLocked resolves the route for a gated invoke and reserves a
-// lease. Caller must hold m.mu and have built m.gate.
-func (m *Manager) gateAcquireLocked(cfg Config, spec InvokeSpec) (*Lease, RouteSpec, error) {
+// resolveGateRouteAllowlist returns the role's routes array
+// (subagents.roles[name].routes), validated against the gate's routes.
+// An explicit host takes precedence and yields (nil, nil); no routes
+// configured also yields (nil, nil). One element is a pin, several are
+// an allowlist — gateAcquireForSpec distinguishes them.
+func (m *Manager) resolveGateRouteAllowlist(cfg Config, spec InvokeSpec) ([]RouteSpec, error) {
+	if strings.TrimSpace(spec.Host) != "" {
+		return nil, nil
+	}
+	ov, ok := cfg.Roles[strings.ToLower(strings.TrimSpace(spec.TypeName))]
+	if !ok || len(ov.Routes) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(ov.Routes))
+	out := make([]RouteSpec, 0, len(ov.Routes))
+	for _, name := range ov.Routes {
+		name = strings.TrimSpace(name)
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		route, ok := m.gate.Route(name)
+		if !ok {
+			return nil, fmt.Errorf("capacity gate: role %q references unknown route %q in routes allowlist", spec.TypeName, name)
+		}
+		out = append(out, route)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// gateAcquireForSpec reserves a lease for a gated invoke: explicit host or
+// single route pin (AcquireLead/AcquireRoute), route allowlist
+// (AcquireWorkerAllowlist), or the worker pool (AcquireWorker).
+func (m *Manager) gateAcquireForSpec(cfg Config, spec InvokeSpec) (*Lease, RouteSpec, error) {
+	if allowed, err := m.resolveGateRouteAllowlist(cfg, spec); err != nil {
+		return nil, RouteSpec{}, err
+	} else if len(allowed) == 1 {
+		route := allowed[0]
+		if route.Name == m.gate.leadRoute {
+			lease, err := m.gate.AcquireLead("", 0)
+			return lease, route, err
+		}
+		lease, err := m.gate.AcquireRoute(route.Name, "", 0)
+		return lease, route, err
+	} else if len(allowed) > 1 {
+		lease, err := m.gate.AcquireWorkerAllowlist("", 0, gateRequiredProvider(cfg, spec), allowed)
+		if err != nil {
+			return nil, RouteSpec{}, err
+		}
+		route, _ := m.gate.Route(lease.RouteName)
+		return lease, route, nil
+	}
 	route, named, err := m.resolveGateRoute(cfg, spec)
 	if err != nil {
 		return nil, RouteSpec{}, err
@@ -309,6 +365,12 @@ func (m *Manager) gateAcquireLocked(cfg Config, spec InvokeSpec) (*Lease, RouteS
 	}
 	lease, err := m.gate.AcquireRoute(route.Name, "", 0)
 	return lease, route, err
+}
+
+// gateAcquireLocked resolves the route for a gated invoke and reserves a
+// lease. Caller must hold m.mu and have built m.gate.
+func (m *Manager) gateAcquireLocked(cfg Config, spec InvokeSpec) (*Lease, RouteSpec, error) {
+	return m.gateAcquireForSpec(cfg, spec)
 }
 
 func (m *Manager) gateAcquireNamed(route RouteSpec, spec InvokeSpec) (*Lease, RouteSpec, error) {
@@ -497,6 +559,13 @@ func (m *Manager) recordTurnEnd(inst *subagentInstance, lease *Lease, turnErr st
 // for an unpinned pool task. waitFor is the route name or provider used
 // for per-route queue-depth counts ("" for unpinned pool tasks).
 func (m *Manager) queuedTarget(cfg Config, spec InvokeSpec) (target, waitFor string) {
+	if allowed, err := m.resolveGateRouteAllowlist(cfg, spec); err == nil && len(allowed) > 1 {
+		names := make([]string, len(allowed))
+		for i, r := range allowed {
+			names[i] = r.Name
+		}
+		return "routes:" + strings.Join(names, ","), ""
+	}
 	if route, named, err := m.resolveGateRoute(cfg, spec); err == nil && named {
 		return route.Name, route.Name
 	}
@@ -609,22 +678,9 @@ func (m *Manager) dispatchWaveGroup(ctx context.Context, batchID string) []Invok
 		spec := entry.Spec
 		spec.ParentID = entry.ParentID
 		spec.Depth = entry.ParentDepth + 1
-		route, named, err := m.resolveGateRoute(cfg, spec)
-		if err != nil {
-			goto rollback
-		}
 		var lease *Lease
-		if !named {
-			lease, err = m.gate.AcquireWorker("", 0, gateRequiredProvider(cfg, spec))
-			if err == nil {
-				route, _ = m.gate.Route(lease.RouteName)
-			}
-		} else if route.Name == m.gate.leadRoute {
-			lease, err = m.gate.AcquireLead("", 0)
-		} else {
-			lease, err = m.gate.AcquireRoute(route.Name, "", 0)
-		}
-		if err != nil {
+		var err error
+		if lease, _, err = m.gateAcquireForSpec(cfg, spec); err != nil {
 			goto rollback
 		}
 		held = append(held, reserved{entry: entry, lease: lease})
@@ -714,6 +770,8 @@ func (m *Manager) executeInvokeGated(ctx context.Context, parentID string, paren
 				reason = fmt.Sprintf("unknown subagent type %q", spec.TypeName)
 			} else if _, _, err := m.resolveGateRoute(cfg, spec); err != nil {
 				reason = err.Error()
+			} else if _, err := m.resolveGateRouteAllowlist(cfg, spec); err != nil {
+				reason = err.Error()
 			}
 		}
 		if reason != "" {
@@ -770,22 +828,9 @@ func (m *Manager) executeWaveGated(ctx context.Context, batchID string, prepared
 	}
 	var held []reserved
 	for _, spec := range prepared {
-		route, named, err := m.resolveGateRoute(cfg, spec)
-		if err != nil {
-			for _, h := range held {
-				m.gate.Release(h.lease.ID, "setup_failed")
-			}
-			return extension.AgentToolResult{}, err
-		}
 		var lease *Lease
-		if !named {
-			lease, err = m.gate.AcquireWorker("", 0, gateRequiredProvider(cfg, spec))
-		} else if route.Name == m.gate.leadRoute {
-			lease, err = m.gate.AcquireLead("", 0)
-		} else {
-			lease, err = m.gate.AcquireRoute(route.Name, "", 0)
-		}
-		if err != nil {
+		var err error
+		if lease, _, err = m.gateAcquireForSpec(cfg, spec); err != nil {
 			for _, h := range held {
 				m.gate.Release(h.lease.ID, "setup_failed")
 			}
@@ -1680,6 +1725,19 @@ func (m *Manager) invoke(ctx context.Context, spec InvokeSpec) (InvokeResult, *s
 			},
 		})
 	}
+	// Web search is opt-in per role (frontmatter `web: true`, define_subagent
+	// enable_web_search, or subagents.roles[name].web in settings). Non-fork
+	// children otherwise get NoExtensions and cannot web_search/web_fetch at
+	// all — hydra/architect peers then have no retrieval path of their own.
+	webEnabled := roleSpec.EnableWebSearch
+	if ov, ok := cfg.Roles[strings.ToLower(strings.TrimSpace(spec.TypeName))]; ok && ov.Web {
+		webEnabled = true
+	}
+	if webEnabled && !spec.Fork {
+		inlineExts = append(inlineExts, websearchext.InlineExtension())
+		extraExtPaths = append(extraExtPaths, "builtin:websearch")
+	}
+
 	// µPi: Item 10 — fork mode preserves parent tool schemas for KV-cache prefix reuse, so
 	// role-level subagent and explicit tool allowlist restrictions must be enforced at execution time.
 	if spec.Fork && (!roleSpec.EnableSubagents || nextDepth >= cfg.MaxDepth || len(roleSpec.Tools) > 0) {
