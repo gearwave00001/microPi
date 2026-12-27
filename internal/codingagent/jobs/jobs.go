@@ -256,6 +256,9 @@ type waiterEntry struct {
 	owner string
 	// scope is the set of jobs this waiter follows; empty means hub-wide legacy wake behavior.
 	scope JobScope
+	// wakeOnly marks non-claiming wake listeners (e.g. invoke_subagent(wait: true)) that should
+	// be interrupted by WakeAgent / addressed messages without claiming reports or deferring JobReporter.
+	wakeOnly bool
 }
 
 type foregroundEntry struct {
@@ -486,6 +489,9 @@ func (m *Manager) endJob(id string, status JobStatus, exitCode *int, tail string
 func (m *Manager) waitersForJobLocked(j *Job) []*waiterEntry {
 	var out []*waiterEntry
 	for w := range m.waiters {
+		if w.wakeOnly {
+			continue
+		}
 		if len(w.scope) == 0 || w.scope[j.ID] || j.ParentID == w.owner {
 			out = append(out, w)
 		}
@@ -802,6 +808,9 @@ func (m *Manager) takeUnreportedIfNoWaiters(by ReportedBy) ([]Job, bool) {
 // waiterClaimsLocked reports whether an active waiter may claim job j's report.
 func (m *Manager) waiterClaimsLocked(j *Job) bool {
 	for w := range m.waiters {
+		if w.wakeOnly {
+			continue
+		}
 		if m.claimableLocked(j, w.owner, w.scope) {
 			return true
 		}
@@ -831,14 +840,25 @@ func (m *Manager) HasUnreported() bool {
 func (m *Manager) HasWaiters() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.waiters) > 0
+	for w := range m.waiters {
+		if !w.wakeOnly {
+			return true
+		}
+	}
+	return false
 }
 
 // WaiterCount reports how many wait calls are currently blocked on jobs.
 func (m *Manager) WaiterCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.waiters)
+	n := 0
+	for w := range m.waiters {
+		if !w.wakeOnly {
+			n++
+		}
+	}
+	return n
 }
 
 // WaitForEnd blocks until a job ends or a subagent posts a parent report (plus JobSettleWindow if more are still running),
@@ -997,6 +1017,31 @@ func (m *Manager) WakeAgent(agentID string) {
 	}
 	m.mu.Unlock()
 	notifyWaiters(waiters, OutcomeWoken)
+}
+
+// RegisterWake registers a wake-only listener for hub agent owner ("" for the root session,
+// a subagent's instance ID otherwise). The returned channel receives when WakeAgent(owner)
+// or an addressed hub message to owner arrives. Unlike WaitAndTakeUnreportedScoped, it does
+// not claim job reports or defer JobReporter (Hardened Wait F5).
+func (m *Manager) RegisterWake(owner string) (<-chan struct{}, func()) {
+	w := &waiterEntry{
+		endCh:    make(chan struct{}, 1),
+		wakeCh:   make(chan struct{}, 1),
+		owner:    owner,
+		wakeOnly: true,
+	}
+	m.mu.Lock()
+	m.waiters[w] = struct{}{}
+	m.mu.Unlock()
+	var once sync.Once
+	unregister := func() {
+		once.Do(func() {
+			m.mu.Lock()
+			delete(m.waiters, w)
+			m.mu.Unlock()
+		})
+	}
+	return w.wakeCh, unregister
 }
 
 // RegisterForeground registers an active backgroundable foreground tool call owned by agentID

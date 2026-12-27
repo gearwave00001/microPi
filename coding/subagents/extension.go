@@ -285,6 +285,7 @@ func (m *Manager) executeInvoke(ctx context.Context, parentID string, parentDept
 			}
 			spec.Depth = parentDepth + 1
 			spec.SilentParent = true
+			spec.InterruptOnWake = true
 			wg.Add(1)
 			go func(idx int, s InvokeSpec) {
 				defer wg.Done()
@@ -311,7 +312,19 @@ func (m *Manager) executeInvoke(ctx context.Context, parentID string, parentDept
 		}
 		if firstErr != nil {
 			if len(launched) > 0 {
-				errWithIDs := fmt.Errorf("partially completed %d subagent(s) [%s] before error: %w", len(launched), strings.Join(launchedIDs, ", "), firstErr)
+				interrupted := 0
+				for _, r := range launched {
+					if r.Interrupted {
+						interrupted++
+					}
+				}
+				var errWithIDs error
+				if interrupted > 0 {
+					errWithIDs = fmt.Errorf("partially launched/completed %d subagent(s) [%s] (%d still running in background after wake interrupt) before error: %w",
+						len(launched), strings.Join(launchedIDs, ", "), interrupted, firstErr)
+				} else {
+					errWithIDs = fmt.Errorf("partially completed %d subagent(s) [%s] before error: %w", len(launched), strings.Join(launchedIDs, ", "), firstErr)
+				}
 				return textToolResult(
 					fmt.Sprintf("%s\n%s", errWithIDs.Error(), marshalToolJSON(launched)),
 					map[string]any{"subagents": launched, "error": firstErr.Error()},
@@ -350,7 +363,18 @@ func (m *Manager) executeInvoke(ctx context.Context, parentID string, parentDept
 
 	var msg string
 	if input.Wait {
-		msg = "Completed subagent(s):\n" + marshalToolJSON(results)
+		interrupted := 0
+		for _, r := range results {
+			if r.Interrupted {
+				interrupted++
+			}
+		}
+		if interrupted > 0 {
+			msg = fmt.Sprintf("Wait interrupted by an incoming message (%d subagent(s) still running in background — handle the message now; they will report back when done, or use wait / manage_subagents):\n%s",
+				interrupted, marshalToolJSON(results))
+		} else {
+			msg = "Completed subagent(s):\n" + marshalToolJSON(results)
+		}
 	} else {
 		msg = "Launched subagent(s) on the hub (no polling needed; reports arrive automatically or via wait):\n" + marshalToolJSON(results)
 	}
@@ -413,6 +437,9 @@ func (m *Manager) executeManage(ctx context.Context, args json.RawMessage) (exte
 		})
 		if err != nil {
 			return extension.AgentToolResult{}, err
+		}
+		if res.Interrupted {
+			return textToolResult("Migrated subagent (wait interrupted by an incoming message — replacement is still running in background):\n"+marshalToolJSON(res), res), nil
 		}
 		return textToolResult("Migrated subagent:\n"+marshalToolJSON(res), res), nil
 	case "transcript":

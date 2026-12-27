@@ -750,3 +750,214 @@ func TestSubagentNoWriteGuardTTYFoldAndSilencedSendMessage(t *testing.T) {
 		t.Fatalf("expected suppressed message text, got %#v", res.Content[0])
 	}
 }
+
+func TestInvokeAndWaitInterruptedByWakeLeavesSubagentRunningAndReportsOnFinish(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	script := &verdictScript{handler: func(_ ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
+		select {
+		case <-started:
+		default:
+			close(started)
+		}
+		<-release
+		return []ai.AssistantContentBlock{ai.TextContent{Text: "background work finished"}}
+	}}
+
+	rootSess, _ := newTestRootSessionWithProvider(t, t.TempDir(), t.TempDir(), script)
+	mgr := ForSession(rootSess)
+	hub := rootSess.BackgroundJobs()
+
+	// 1. Root caller (ParentID == "") is woken by WakeAgent(""), leaving child running and enabling parent report.
+	type waitOut struct {
+		res InvokeResult
+		err error
+	}
+	doneCh := make(chan waitOut, 1)
+	go func() {
+		res, err := mgr.InvokeAndWait(context.Background(), InvokeSpec{
+			TypeName:        "research",
+			Role:            "Slow Worker",
+			Prompt:          "do slow work",
+			SilentParent:    true,
+			InterruptOnWake: true,
+		})
+		doneCh <- waitOut{res: res, err: err}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for subagent to start")
+	}
+
+	// RegisterWake must NOT appear as a job-claiming waiter (Hardened Wait F5).
+	if hub.HasWaiters() {
+		t.Fatal("wake-only listener from InvokeAndWait must not count as HasWaiters()")
+	}
+
+	// Unrelated agent wake must NOT interrupt root's InvokeAndWait.
+	hub.WakeAgent("some-other-subagent")
+	select {
+	case out := <-doneCh:
+		t.Fatalf("unrelated WakeAgent interrupted root InvokeAndWait: %+v", out)
+	case <-time.After(40 * time.Millisecond):
+	}
+
+	// User message / steer fires WakeAgent("") -> immediately interrupts InvokeAndWait!
+	hub.WakeAgent("")
+	var out waitOut
+	select {
+	case out = <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("WakeAgent(\"\") did not interrupt InvokeAndWait")
+	}
+	if out.err != nil {
+		t.Fatalf("InvokeAndWait returned error on wake: %v", out.err)
+	}
+	if !out.res.Interrupted {
+		t.Fatalf("expected Interrupted=true, got %+v", out.res)
+	}
+	if out.res.Status != string(jobs.StatusRunning) {
+		t.Fatalf("expected subagent still running after wake interrupt, got status=%q", out.res.Status)
+	}
+
+	// Now let the subagent finish — since silentParent was flipped to false, its completion
+	// report must be delivered to the hub for the parent!
+	close(release)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if j, ok := hub.Get(out.res.ID); ok && strings.Contains(j.PendingReport, "background work finished") {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	j, _ := hub.Get(out.res.ID)
+	t.Fatalf("expected completion PendingReport after wake-interrupted subagent finished, got %+v", j)
+}
+
+func TestInvokeAndWaitInterruptedByHubSendMessageAndParallelBatch(t *testing.T) {
+	slowStarted := make(chan struct{})
+	slowRelease := make(chan struct{})
+	defer close(slowRelease)
+
+	script := &verdictScript{handler: func(tr ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
+		rawMsgs, _ := json.Marshal(tr.Messages())
+		if strings.Contains(string(rawMsgs), "SLOW") {
+			select {
+			case <-slowStarted:
+			default:
+				close(slowStarted)
+			}
+			<-slowRelease
+			return []ai.AssistantContentBlock{ai.TextContent{Text: "slow done"}}
+		}
+		return []ai.AssistantContentBlock{ai.TextContent{Text: "fast done"}}
+	}}
+
+	rootSess, _ := newTestRootSessionWithProvider(t, t.TempDir(), t.TempDir(), script)
+	mgr := ForSession(rootSess)
+	hub := rootSess.BackgroundJobs()
+
+	// Case 1: Root executeInvoke(wait: true) parallel batch (one fast + one slow) interrupted by SendMessage(sender, "root", ...).
+	sender := hub.Add(jobs.JobSpec{Kind: jobs.KindSubagent, Role: "Peer", Command: "peer"}, time.Now())
+	type batchOut struct {
+		res extension.AgentToolResult
+		err error
+	}
+	batchCh := make(chan batchOut, 1)
+	go func() {
+		raw := json.RawMessage(`{"wait":true,"subagents":[{"type_name":"research","role":"Fast","prompt":"FAST"},{"type_name":"research","role":"Slow","prompt":"SLOW"}]}`)
+		res, err := mgr.executeInvoke(context.Background(), jobs.RootAgentID, 0, raw)
+		batchCh <- batchOut{res: res, err: err}
+	}()
+
+	select {
+	case <-slowStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for slow batch subagent")
+	}
+	// Give the fast sibling a moment to settle before interrupting.
+	time.Sleep(40 * time.Millisecond)
+
+	if _, err := hub.SendMessage(sender.Job.ID, jobs.RootAgentID, "urgent update for root"); err != nil {
+		t.Fatalf("SendMessage to root: %v", err)
+	}
+	var bOut batchOut
+	select {
+	case bOut = <-batchCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SendMessage to root did not interrupt parallel executeInvoke(wait: true)")
+	}
+	if bOut.err != nil {
+		t.Fatalf("executeInvoke returned error: %v", bOut.err)
+	}
+	txt := bOut.res.Content[0].(ai.TextContent).Text
+	if !strings.Contains(txt, "Wait interrupted by an incoming message") {
+		t.Fatalf("expected interrupted message in batch result, got %q", txt)
+	}
+
+	// Case 2: Real subagent parent (like /teamwork orchestrator) interrupted by SendMessage("root", parentID, ...).
+	parentDone := make(chan struct{})
+	childStarted := make(chan struct{})
+	childRelease := make(chan struct{})
+	defer close(childRelease)
+	childScript := &verdictScript{handler: func(tr ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
+		rawMsgs, _ := json.Marshal(tr.Messages())
+		if strings.Contains(string(rawMsgs), "CHILD_WORK") {
+			select {
+			case <-childStarted:
+			default:
+				close(childStarted)
+			}
+			<-childRelease
+			return []ai.AssistantContentBlock{ai.TextContent{Text: "child done"}}
+		}
+		return []ai.AssistantContentBlock{ai.TextContent{Text: "orch ready"}}
+	}}
+	rootSess2, _ := newTestRootSessionWithProvider(t, t.TempDir(), t.TempDir(), childScript)
+	mgr2 := ForSession(rootSess2)
+	hub2 := rootSess2.BackgroundJobs()
+	orchRes, err := mgr2.InvokeAndWait(context.Background(), InvokeSpec{
+		TypeName:     "research",
+		Role:         "Orchestrator",
+		Prompt:       "init orch",
+		SilentParent: true,
+	})
+	if err != nil {
+		t.Fatalf("start orchestrator: %v", err)
+	}
+
+	var childRes InvokeResult
+	var childErr error
+	go func() {
+		defer close(parentDone)
+		childRes, childErr = mgr2.InvokeAndWait(context.Background(), InvokeSpec{
+			TypeName:        "research",
+			Role:            "Worker",
+			Prompt:          "CHILD_WORK",
+			ParentID:        orchRes.ID,
+			Depth:           1,
+			SilentParent:    true,
+			InterruptOnWake: true,
+		})
+	}()
+
+	select {
+	case <-childStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for child subagent")
+	}
+
+	if _, err := hub2.SendMessage(jobs.RootAgentID, orchRes.ID, "hey orchestrator, change plans"); err != nil {
+		t.Fatalf("SendMessage to orchestrator: %v", err)
+	}
+	select {
+	case <-parentDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("SendMessage to subagent parent did not interrupt InvokeAndWait")
+	}
+	if childErr != nil || !childRes.Interrupted || childRes.Status != string(jobs.StatusRunning) {
+		t.Fatalf("expected interrupted running child, got res=%+v err=%v", childRes, childErr)
+	}
+}
