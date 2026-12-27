@@ -15,13 +15,20 @@ You are in strict read-only architecture & planning mode. File modifications (ed
 
 Follow this 3-phase workflow:`
 
-func buildArchitectReadOnlyPrompt(peers int, fast bool) string {
+func buildArchitectReadOnlyPrompt(peers int, fast bool, peerRoutes []string) string {
 	var b strings.Builder
 	b.WriteString(architectReadOnlyPromptBase)
 	b.WriteString("\n\nPhase 1 — Parallel Read-Only Discovery (Hydra):")
-	if peers >= 2 {
+	switch {
+	case len(peerRoutes) > 0:
+		// Capacity-blind fan-out: one peer per configured route, each
+		// with the identical brief and an explicit host pin. A full
+		// route queues — never rebalance onto another route, because
+		// the point is a different opinion from every configured model.
+		fmt.Fprintf(&b, "\n- FAN-OUT: launch exactly one read-only peer per route in %s via invoke_subagent (type_name: research or architect), each with host set to its route and the IDENTICAL brief. Do not split the work into different angles per peer — give every route the same question so their opinions are comparable. If a route is full, let the launch queue; never move a peer to a different route. Peers may cross-check findings via send_message.", strings.Join(peerRoutes, ", "))
+	case peers >= 2:
 		fmt.Fprintf(&b, "\n- Launch %d parallel read-only peers via invoke_subagent (e.g. research / architect) covering distinct angles: codebase architecture & affected files, existing tests/invariants/edge cases, and web_search/web_fetch docs when external APIs or libraries are involved. Peers may cross-check findings via send_message.", peers)
-	} else {
+	default:
 		b.WriteString("\n- Explore the codebase thoroughly using read, grep, find, project_search, read-only bash, and web_search/web_fetch when external docs are relevant.")
 	}
 	b.WriteString("\n- Never ask the user any question that can be answered directly from the codebase.")
@@ -145,7 +152,7 @@ func (c *Controller) architectContextMessage() string {
 				peers = defaultHydraPeers
 			}
 		}
-		msg := buildArchitectReadOnlyPrompt(peers, c.architectFast)
+		msg := buildArchitectReadOnlyPrompt(peers, c.architectFast, c.config().Hydra.PeerRoutes)
 		if c.plan.Title != "" {
 			msg += "\n\nCurrent architecture topic: " + c.plan.Title
 		}

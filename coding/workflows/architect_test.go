@@ -111,3 +111,19 @@ func TestArchitectModeReadOnlyGuardPromptAndLifecycle(t *testing.T) {
 		t.Fatalf("expected exit notice, got %v", notices)
 	}
 }
+
+func TestArchitectPeerRoutesFanOutPrompt(t *testing.T) {
+	msg := buildArchitectReadOnlyPrompt(3, false, []string{"ws227", "ws224", "ws222"})
+	for _, want := range []string{"FAN-OUT", "ws227, ws224, ws222", "IDENTICAL brief", "never move a peer to a different route"} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("fan-out prompt missing %q:\n%s", want, msg)
+		}
+	}
+	if strings.Contains(msg, "distinct angles") {
+		t.Fatalf("fan-out prompt must not split angles per peer:\n%s", msg)
+	}
+	msg = buildArchitectReadOnlyPrompt(3, false, nil)
+	if strings.Contains(msg, "FAN-OUT") || !strings.Contains(msg, "distinct angles") {
+		t.Fatalf("peer-count prompt changed unexpectedly:\n%s", msg)
+	}
+}

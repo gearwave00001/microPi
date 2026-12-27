@@ -94,6 +94,13 @@ type AutoresearchConfig struct {
 // HydraConfig configures /hydra multi-agent research defaults.
 type HydraConfig struct {
 	DefaultPeers int `json:"defaultPeers,omitempty"`
+	// PeerRoutes, when non-empty, makes /architect Phase 1 fan out one
+	// discovery peer per listed capacity-gate route, each with the
+	// identical brief and an explicit host pin. Peers queue on a full
+	// route instead of rebalancing — capacity is deliberately ignored so
+	// every configured model gets the same question and a different
+	// opinion. Empty (default) keeps the peer-count behaviour.
+	PeerRoutes []string `json:"peerRoutes,omitempty"`
 }
 
 // Config holds user/project settings under the top-level "workflows" key in settings.json.
@@ -185,6 +192,9 @@ func LoadConfig(sm *coding.SettingsManager) Config {
 	}
 	if parsed.Hydra.DefaultPeers >= 2 && parsed.Hydra.DefaultPeers <= 8 {
 		cfg.Hydra.DefaultPeers = parsed.Hydra.DefaultPeers
+	}
+	if len(parsed.Hydra.PeerRoutes) > 0 {
+		cfg.Hydra.PeerRoutes = parsed.Hydra.PeerRoutes
 	}
 	return cfg
 }
