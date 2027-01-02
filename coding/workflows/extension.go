@@ -40,6 +40,7 @@ func Factory() extension.ExtensionFactory {
 				return extension.BeforeAgentStartEventResult{}, nil
 			}
 			ctrl.uiContext(ctx)
+			ctrl.syncActiveWorkflowTools()
 			var parts []string
 			ctrl.mu.Lock()
 			mode := ctrl.activeMode
@@ -57,9 +58,13 @@ func Factory() extension.ExtensionFactory {
 				if pm := ctrl.planContextMessage(); pm != "" {
 					parts = append(parts, pm)
 				}
-			case "architect":
-				if am := ctrl.architectContextMessage(); am != "" {
-					parts = append(parts, am)
+			case "formal-design":
+				if fm := ctrl.formalDesignContextMessage(); fm != "" {
+					parts = append(parts, fm)
+				}
+			case "verify":
+				if vm := ctrl.verifyContextMessage(); vm != "" {
+					parts = append(parts, vm)
 				}
 			case "goal":
 				if gm := ctrl.goalPinnedPrompt(); gm != "" {
@@ -77,6 +82,9 @@ func Factory() extension.ExtensionFactory {
 				if hm := ctrl.hydraContextMessage(); hm != "" {
 					parts = append(parts, hm)
 				}
+			}
+			if vm := ctrl.onVibecodeUserTurnStart(); vm != "" {
+				parts = append(parts, vm)
 			}
 			if len(parts) == 0 {
 				return extension.BeforeAgentStartEventResult{}, nil
@@ -102,12 +110,19 @@ func Factory() extension.ExtensionFactory {
 			if block, reason := ctrl.checkPlanToolCall(evt.ToolName, evt.Input); block {
 				return extension.ToolCallEventResult{Block: true, Reason: reason}, nil
 			}
+			if block, reason := ctrl.checkFormalDesignToolCall(evt.ToolName); block {
+				return extension.ToolCallEventResult{Block: true, Reason: reason}, nil
+			}
 			if block, reason := ctrl.checkTeamworkSentinelToolCall(evt.ToolName, evt.Input); block {
 				return extension.ToolCallEventResult{Block: true, Reason: reason}, nil
 			}
 			// µPi G4: ask_question is blocked while /autoresearch runs — a
 			// blocking question would stall the unattended loop.
 			if block, reason := ctrl.checkAutoresearchAskQuestionToolCall(evt.ToolName); block {
+				return extension.ToolCallEventResult{Block: true, Reason: reason}, nil
+			}
+			// µPi Vibecode: ask_question is blocked fail-closed in `auto` mode (`formal/Vibecode.lean`).
+			if block, reason := ctrl.checkVibecodeAskQuestionToolCall(evt.ToolName); block {
 				return extension.ToolCallEventResult{Block: true, Reason: reason}, nil
 			}
 			return extension.ToolCallEventResult{}, nil
@@ -130,32 +145,10 @@ func Factory() extension.ExtensionFactory {
 			if res, handled := ctrl.onAutoresearchBeforeSettle(ctx, evt); handled {
 				return res, nil
 			}
+			if res, handled := ctrl.onVerifyBeforeSettle(ctx, evt); handled {
+				return res, nil
+			}
 			return extension.AgentBeforeSettleEventResult{}, nil
-		})
-
-		pi.OnAgentStart(func(ctx context.Context, _ extension.AgentStartEvent) error {
-			if ctrl, err := controllerFromCtx(ctx, pi); err == nil {
-				ctrl.startPigWidget(ctx)
-			}
-			return nil
-		})
-
-		pi.OnMessageUpdate(func(ctx context.Context, evt extension.MessageUpdateEvent) error {
-			n := assistantDeltaBytes(evt.AssistantMessageEvent)
-			if n <= 0 {
-				return nil
-			}
-			if ctrl, err := controllerFromCtx(ctx, pi); err == nil {
-				ctrl.recordPigDelta(n)
-			}
-			return nil
-		})
-
-		pi.OnAgentEnd(func(ctx context.Context, _ extension.AgentEndEvent) error {
-			if ctrl, err := controllerFromCtx(ctx, pi); err == nil {
-				ctrl.stopPigWidget()
-			}
-			return nil
 		})
 
 		pi.OnAgentSettled(func(ctx context.Context, evt extension.AgentSettledEvent) error {
@@ -175,6 +168,13 @@ func Factory() extension.ExtensionFactory {
 		pi.RegisterTool(askQuestionTool(pi))
 		pi.RegisterTool(updateStepsTool(pi))
 		pi.RegisterTool(planUpdateTool(pi))
+		// µPi: mode-gated formal design and roundtrip verification tools (DefaultActive: false).
+		pi.RegisterTool(specGraphTool(pi))
+		pi.RegisterTool(smtCheckTool(pi))
+		pi.RegisterTool(formalClarifyTool(pi))
+		pi.RegisterTool(formalDiscussTool(pi))
+		pi.RegisterTool(formalRoundtripTool(pi))
+		pi.RegisterTool(verifyRoundtripTool(pi))
 		pi.RegisterTool(goalUpdateTool(pi))
 		pi.RegisterTool(goalCompleteTool(pi))
 		// Also register team board & victory audit tools on root so the Sentinel can inspect the board and audit completion.
@@ -203,6 +203,12 @@ func Factory() extension.ExtensionFactory {
 		pi.RegisterTool(swarmCollectTool(pi))
 		pi.RegisterTool(boardPostRootTool(pi))
 		pi.RegisterTool(boardReadRootTool(pi))
+		pi.RegisterTool(boardSearchRootTool(pi))
+		pi.RegisterTool(boardEditRootTool(pi))
+		pi.RegisterTool(boardDeleteRootTool(pi))
+		pi.RegisterTool(teamRecruitRootTool(pi))
+		pi.RegisterTool(teamWakeRootTool(pi))
+		pi.RegisterTool(teamPeersRootTool(pi))
 		pi.RegisterTool(bashChainRootTool(pi))
 		// µPi autoresearch experiment tools (B2, OMP init/run/log/update_notes
 		// mirror); activated only while the autoresearch mode is active.
@@ -211,16 +217,20 @@ func Factory() extension.ExtensionFactory {
 		pi.RegisterTool(logExperimentTool(pi))
 		pi.RegisterTool(escalateTool(pi))
 		pi.RegisterTool(updateNotesTool(pi))
+		pi.RegisterTool(tournamentSolveRootTool(pi))
+		pi.RegisterTool(vibecodeDispatchTool(pi))
 
 		// Register workflow slash commands.
 		registerGrillCommand(pi)
 		registerPlanCommand(pi)
-		registerArchitectCommand(pi)
+		registerFormalDesignCommand(pi)
+		registerVerifyCommand(pi)
 		registerGoalCommand(pi)
 		registerTeamworkCommand(pi)
 		registerSwarmCommand(pi)
 		registerHydraCommand(pi)
 		registerAutoresearchCommand(pi)
+		registerVibeCommand(pi)
 		return nil
 	}
 }

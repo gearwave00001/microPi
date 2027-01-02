@@ -24,10 +24,18 @@ const (
 	VerdictFail = "fail"
 )
 
+// VerdictFinding is one clause-traced blocking finding recorded by a judge on fail.
+type VerdictFinding struct {
+	ClauseRef string `json:"clause_ref"` // violated contract/plan clause, or "build/test failure" / "regression"
+	Evidence  string `json:"evidence"`   // concrete observed failure, file:line, or command output
+}
+
 // Verdict is the decision a judge recorded with the verdict tool.
 type Verdict struct {
-	Decision string `json:"decision"`          // VerdictPass or VerdictFail
-	Summary  string `json:"summary,omitempty"` // evidence per requirement, or every blocking finding on fail
+	Decision         string           `json:"decision"`                    // VerdictPass or VerdictFail
+	Summary          string           `json:"summary,omitempty"`           // evidence per requirement, or concise fail overview
+	BlockingFindings []VerdictFinding `json:"blocking_findings,omitempty"` // clause-traced blockers (only valid when decision == fail)
+	AdvisoryFindings []string         `json:"advisory_findings,omitempty"` // non-blocking hardening/defense-in-depth notes
 }
 
 // Passed reports whether the verdict is a pass. A judge that recorded no verdict (nil) never passes.
@@ -44,7 +52,21 @@ func (v *Verdict) report() string { return fmt.Sprintf("[verdict: %s] %s", v.Dec
 // must not read a decision into it.
 func (r InvokeResult) VerdictExplanation() string {
 	if r.Verdict != nil {
-		return r.Verdict.Summary
+		var b strings.Builder
+		b.WriteString(r.Verdict.Summary)
+		if len(r.Verdict.BlockingFindings) > 0 {
+			b.WriteString("\n\nBlocking findings:")
+			for i, f := range r.Verdict.BlockingFindings {
+				fmt.Fprintf(&b, "\n%d. [%s] %s", i+1, f.ClauseRef, f.Evidence)
+			}
+		}
+		if len(r.Verdict.AdvisoryFindings) > 0 {
+			b.WriteString("\n\nAdvisory notes (non-blocking — do not fail or expand scope for these):")
+			for _, a := range r.Verdict.AdvisoryFindings {
+				fmt.Fprintf(&b, "\n- %s", a)
+			}
+		}
+		return strings.TrimSpace(b.String())
 	}
 	msg := "no verdict recorded: the judge ended its turn without calling the verdict tool"
 	if r.VerdictNudges > 0 {
@@ -61,7 +83,9 @@ func (r InvokeResult) VerdictExplanation() string {
 // session, and to the fork-context user message of a forked judge, whose system prompt must stay the parent's
 // for KV-cache reuse.
 const judgeInstructions = `Judge mode:
-- Your decision reaches the caller only through the verdict tool. Call it as your final action with decision "pass" or "fail" and a summary holding the concrete evidence per requirement, or every blocking finding on "fail". The call ends your turn.
+- Your decision reaches the caller only through the verdict tool. Call it as your final action with decision "pass" or "fail" and a summary holding the concrete evidence per requirement, or a concise overview of blocking findings on "fail". The call ends your turn.
+- On "fail", put each blocking finding in blocking_findings with clause_ref (the exact frozen contract/plan clause violated, or "build/test failure" / "regression") and concrete evidence.
+- Put optional defense-in-depth hardening, extra strictness, or out-of-scope edge cases in advisory_findings — NEVER in blocking_findings. If only advisory_findings exist, record decision "pass".
 - Your reply carries findings, not a decision: do not close it with a verdict line or an overall pass/fail statement; the verdict tool's summary is where that goes.
 - A turn that ends without the verdict call records no verdict, and the caller treats that as not passed.`
 
@@ -116,7 +140,25 @@ func (m *Manager) makeVerdictTool(inst *subagentInstance) extension.ToolDefiniti
 			"type": "object",
 			"properties": {
 				"decision": { "type": "string", "enum": ["pass", "fail"], "description": "Your decision." },
-				"summary": { "type": "string", "description": "Concrete evidence per requirement, or every blocking finding on fail." }
+				"summary": { "type": "string", "description": "Concrete evidence per requirement, or concise fail overview." },
+				"blocking_findings": {
+					"type": "array",
+					"description": "Clause-traced blocking findings (only when decision is fail). Each item must cite the specific violated requirement clause or build/test failure.",
+					"items": {
+						"type": "object",
+						"required": ["clause_ref", "evidence"],
+						"properties": {
+							"clause_ref": { "type": "string", "description": "Exact requirement/plan/spec clause violated, or 'build/test failure' / 'regression'." },
+							"evidence": { "type": "string", "description": "Concrete observed failure, file:line, or command output." }
+						},
+						"additionalProperties": false
+					}
+				},
+				"advisory_findings": {
+					"type": "array",
+					"description": "Optional non-blocking defense-in-depth or hardening notes (allowed on pass; never block completion).",
+					"items": { "type": "string" }
+				}
 			},
 			"required": ["decision", "summary"],
 			"additionalProperties": false
@@ -124,18 +166,39 @@ func (m *Manager) makeVerdictTool(inst *subagentInstance) extension.ToolDefiniti
 		ExecutionMode: "sequential",
 		Execute: func(_ context.Context, _ string, args json.RawMessage, _ extension.AgentToolUpdateCallback) (extension.AgentToolResult, error) {
 			var input struct {
-				Decision string `json:"decision"`
-				Summary  string `json:"summary"`
+				Decision         string           `json:"decision"`
+				Summary          string           `json:"summary"`
+				BlockingFindings []VerdictFinding `json:"blocking_findings"`
+				AdvisoryFindings []string         `json:"advisory_findings"`
 			}
 			if err := json.Unmarshal(args, &input); err != nil {
 				return extension.AgentToolResult{}, fmt.Errorf("invalid verdict arguments: %w", err)
 			}
-			v := &Verdict{Decision: strings.ToLower(strings.TrimSpace(input.Decision)), Summary: strings.TrimSpace(input.Summary)}
+			v := &Verdict{
+				Decision: strings.ToLower(strings.TrimSpace(input.Decision)),
+				Summary:  strings.TrimSpace(input.Summary),
+			}
 			if v.Decision != VerdictPass && v.Decision != VerdictFail {
 				return extension.AgentToolResult{}, fmt.Errorf("verdict decision must be %q or %q, got %q", VerdictPass, VerdictFail, input.Decision)
 			}
 			if v.Summary == "" {
 				return extension.AgentToolResult{}, errors.New("verdict summary is required: the evidence per requirement, or the blocking findings")
+			}
+			for i, f := range input.BlockingFindings {
+				ref := strings.TrimSpace(f.ClauseRef)
+				ev := strings.TrimSpace(f.Evidence)
+				if ref == "" || ev == "" {
+					return extension.AgentToolResult{}, fmt.Errorf("blocking_findings[%d] requires non-empty clause_ref and evidence", i)
+				}
+				v.BlockingFindings = append(v.BlockingFindings, VerdictFinding{ClauseRef: ref, Evidence: ev})
+			}
+			for _, a := range input.AdvisoryFindings {
+				if trimmed := strings.TrimSpace(a); trimmed != "" {
+					v.AdvisoryFindings = append(v.AdvisoryFindings, trimmed)
+				}
+			}
+			if v.Decision == VerdictPass && len(v.BlockingFindings) > 0 {
+				return extension.AgentToolResult{}, errors.New("cannot record decision \"pass\" with non-empty blocking_findings; move non-blocking notes to advisory_findings or record decision \"fail\"")
 			}
 			inst.mu.Lock()
 			inst.verdict = v

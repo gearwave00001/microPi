@@ -634,6 +634,15 @@ func (r *Runner) BindAbort(abort func()) {
 	r.contextActions.Abort = abort
 }
 
+// BindHostSession installs the live in-process host session getter (*coding.Session) on the
+// runner without replacing any other mode context actions (used by Session.ReplaceRunner on /reload).
+func (r *Runner) BindHostSession(hostSession func() any) {
+	if r == nil || hostSession == nil {
+		return
+	}
+	r.contextActions.HostSession = hostSession
+}
+
 // BindSystemPromptOptions installs a live Session options source when the mode has not supplied one. Bind before handler dispatch.
 func (r *Runner) BindSystemPromptOptions(get func() *extension.BuildSystemPromptOptions) {
 	if r.contextActions.GetSystemPromptOptions == nil {
@@ -2323,12 +2332,125 @@ var errLeadingSystemRemoved = errors.New("Handler removed the leading system mes
 // pig note: the payload type is `any` because upstream types it as
 // `unknown` (provider-specific). Callers cast back to the concrete
 // provider request type after this returns.
+// ProviderRequestBlockedError is returned when a before_provider_request or
+// before_provider_headers handler explicitly vetoes an outbound request.
+type ProviderRequestBlockedError = extension.ProviderRequestBlockedError
+
+func providerVetoFromMap(m map[string]any) (reason string, blocked bool) {
+	b, ok := m["block"].(bool)
+	if !ok || !b {
+		return "", false
+	}
+	for k := range m {
+		if k != "block" && k != "reason" {
+			return "", false
+		}
+	}
+	if rawReason, present := m["reason"]; present && rawReason != nil {
+		r, ok := rawReason.(string)
+		if !ok {
+			return "", false
+		}
+		reason = r
+	}
+	return reason, true
+}
+
+func isProviderVetoEnvelope(handlerResult any) bool {
+	switch v := handlerResult.(type) {
+	case extension.BeforeProviderRequestResult, *extension.BeforeProviderRequestResult,
+		extension.BeforeProviderHeadersResult, *extension.BeforeProviderHeadersResult:
+		return true
+	case map[string]any:
+		if _, hasBlock := v["block"].(bool); !hasBlock {
+			return false
+		}
+		for k := range v {
+			if k != "block" && k != "reason" {
+				return false
+			}
+		}
+		if rawReason, present := v["reason"]; present && rawReason != nil {
+			if _, ok := rawReason.(string); !ok {
+				return false
+			}
+		}
+		return true
+	case json.RawMessage:
+		return isProviderVetoEnvelopeJSON(v)
+	case *json.RawMessage:
+		if v != nil {
+			return isProviderVetoEnvelopeJSON(*v)
+		}
+	}
+	return false
+}
+
+func isProviderVetoEnvelopeJSON(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return false
+	}
+	var m map[string]any
+	if err := json.Unmarshal(trimmed, &m); err != nil {
+		return false
+	}
+	return isProviderVetoEnvelope(m)
+}
+
+func extractProviderBlock(handlerResult any) (reason string, blocked bool) {
+	switch v := handlerResult.(type) {
+	case extension.BeforeProviderRequestResult:
+		if v.Block {
+			return v.Reason, true
+		}
+		return "", false
+	case *extension.BeforeProviderRequestResult:
+		if v != nil && v.Block {
+			return v.Reason, true
+		}
+		return "", false
+	case extension.BeforeProviderHeadersResult:
+		if v.Block {
+			return v.Reason, true
+		}
+		return "", false
+	case *extension.BeforeProviderHeadersResult:
+		if v != nil && v.Block {
+			return v.Reason, true
+		}
+		return "", false
+	case map[string]any:
+		return providerVetoFromMap(v)
+	case json.RawMessage:
+		return extractProviderBlockJSON(v)
+	case *json.RawMessage:
+		if v != nil {
+			return extractProviderBlockJSON(*v)
+		}
+	}
+	return "", false
+}
+
+func extractProviderBlockJSON(raw json.RawMessage) (reason string, blocked bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return "", false
+	}
+	var m map[string]any
+	if err := json.Unmarshal(trimmed, &m); err != nil {
+		return "", false
+	}
+	return providerVetoFromMap(m)
+}
+
 func (r *Runner) EmitBeforeProviderRequest(ctx context.Context, payload any) (any, error) {
 	if err := r.assertEmitOpen(); err != nil {
 		return nil, err
 	}
 
 	dispatchCtx := r.dispatchContext(ctx)
+	meta, _ := extension.ProviderHookMetaFromContext(ctx)
 	current := payload
 
 	for _, snapshot := range snapshotEventHandlers(r.extensions, "before_provider_request") {
@@ -2338,16 +2460,28 @@ func (r *Runner) EmitBeforeProviderRequest(ctx context.Context, payload any) (an
 		}
 		for _, handler := range handlers {
 			event := extension.BeforeProviderRequestEvent{
-				Type:    "before_provider_request",
-				Payload: current,
+				Type:     "before_provider_request",
+				Payload:  current,
+				Provider: meta.Provider,
+				API:      meta.API,
+				Model:    meta.Model,
+				CWD:      meta.CWD,
 			}
 			handlerResult, err := callHandler(handler, event, dispatchCtx)
 			if err != nil {
+				if blocked, ok := errors.AsType[*extension.ProviderRequestBlockedError](err); ok {
+					return nil, blocked
+				}
 				r.recordHandlerError(ctx, ext.Path, "before_provider_request", err)
 				// Upstream's catch keeps currentPayload as the handler left it: an in-place edit before a throw is in the request. An extension in another process reports the payload it left beside its error (raw JSON); a result a native handler returns beside its error is no result in Pi, where a throw returns nothing.
-				if _, edited := handlerResult.(json.RawMessage); !edited {
+				if _, edited := handlerResult.(json.RawMessage); !edited || isProviderVetoEnvelope(handlerResult) {
 					continue
 				}
+			} else if reason, blocked := extractProviderBlock(handlerResult); blocked {
+				return nil, &extension.ProviderRequestBlockedError{Event: "before_provider_request", Reason: reason}
+			} else if isProviderVetoEnvelope(handlerResult) {
+				// Non-blocking {block: false} envelope is not a replacement payload.
+				continue
 			}
 			// Upstream: `if (handlerResult !== undefined) currentPayload = handlerResult`.
 			// In Go, nil is the closest equivalent of undefined; a handler
@@ -2427,16 +2561,29 @@ func (r *Runner) EmitBeforeProviderHeaders(ctx context.Context, headers extensio
 		headers = extension.ProviderHeaders{}
 	}
 	dispatchCtx := r.dispatchContext(ctx)
+	meta, _ := extension.ProviderHookMetaFromContext(ctx)
 	for _, snapshot := range snapshotEventHandlers(r.extensions, "before_provider_headers") {
 		ext := snapshot.ext
 		for _, handler := range snapshot.handlers {
-			event := extension.BeforeProviderHeadersEvent{Type: "before_provider_headers", Headers: headers}
+			event := extension.BeforeProviderHeadersEvent{
+				Type:     "before_provider_headers",
+				Headers:  headers,
+				Provider: meta.Provider,
+				API:      meta.API,
+				Model:    meta.Model,
+				CWD:      meta.CWD,
+			}
 			handlerResult, err := callHandler(handler, event, dispatchCtx)
 			if err != nil {
+				if blocked, ok := errors.AsType[*extension.ProviderRequestBlockedError](err); ok {
+					return nil, blocked
+				}
 				r.recordHandlerError(ctx, ext.Path, "before_provider_headers", err)
+			} else if reason, blocked := extractProviderBlock(handlerResult); blocked {
+				return nil, &extension.ProviderRequestBlockedError{Event: "before_provider_headers", Reason: reason}
 			}
 			// Upstream's catch keeps the headers as the handler left them: an in-place edit before a throw is in the request. Only an extension in another process reports them (raw JSON).
-			if _, left := handlerResult.(json.RawMessage); !left {
+			if _, left := handlerResult.(json.RawMessage); !left || isProviderVetoEnvelope(handlerResult) {
 				continue
 			}
 			replacement, ok := coerceResult[extension.ProviderHeaders](handlerResult)

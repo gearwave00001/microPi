@@ -16,8 +16,11 @@ import (
 // BtwModalOptions configures a BtwModalComponent.
 type BtwModalOptions struct {
 	ModelName     string
+	InitialBanner string
+	FinishEnabled bool
 	Rows          func() int
 	OnSubmit      func(question string)
+	OnFinish      func()
 	OnClose       func()
 	RequestRender func()
 }
@@ -29,6 +32,7 @@ const (
 	btwEntryAssistant
 	btwEntryTool
 	btwEntryError
+	btwEntryNotice
 )
 
 type btwEntry struct {
@@ -53,6 +57,7 @@ type BtwModalComponent struct {
 	entries       []btwEntry
 	turns         int
 	streaming     bool
+	summarizing   bool
 	scrollOffset  int
 	dirty         bool
 	stateVersion  uint64
@@ -67,9 +72,40 @@ var (
 
 // NewBtwModalComponent creates a BtwModalComponent with the provided options.
 func NewBtwModalComponent(opts BtwModalOptions) *BtwModalComponent {
+	var entries []btwEntry
+	if banner := strings.TrimSpace(opts.InitialBanner); banner != "" {
+		entries = append(entries, btwEntry{kind: btwEntryNotice, text: banner})
+	}
 	return &BtwModalComponent{
-		opts:  opts,
-		dirty: true,
+		opts:    opts,
+		entries: entries,
+		dirty:   true,
+	}
+}
+
+// Turns returns the number of user turns submitted in the modal.
+func (m *BtwModalComponent) Turns() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.turns
+}
+
+// SetSummarizing toggles the branch-discussion summarization state and updates the modal display.
+func (m *BtwModalComponent) SetSummarizing(active bool) {
+	m.mu.Lock()
+	m.summarizing = active
+	if active {
+		m.streaming = true
+		m.scrollOffset = 0
+		m.scrollVersion++
+		m.entries = append(m.entries, btwEntry{kind: btwEntryNotice, text: "Summarizing agreed requirements..."})
+	}
+	m.dirty = true
+	m.stateVersion++
+	requestRender := m.opts.RequestRender
+	m.mu.Unlock()
+	if requestRender != nil {
+		requestRender()
 	}
 }
 
@@ -316,17 +352,29 @@ func (m *BtwModalComponent) HandleInput(data string) {
 	var (
 		requestRender func()
 		onSubmit      func(string)
+		onFinish      func()
 		submitQ       string
+		triggerFinish bool
 		changed       bool
 	)
 
 	switch {
 	case kb.Matches(data, tui.KBSelectConfirm) || data == "\n":
-		// µPi: ignore Enter while streaming so queued draft text is preserved until the turn completes.
-		if m.streaming {
+		// µPi: ignore Enter while streaming or summarizing so queued draft text is preserved.
+		if m.streaming || m.summarizing {
 			break
 		}
 		q := strings.TrimSpace(m.input)
+		if m.opts.FinishEnabled && strings.EqualFold(q, "/done") {
+			m.input = ""
+			m.dirty = true
+			m.stateVersion++
+			onFinish = m.opts.OnFinish
+			requestRender = m.opts.RequestRender
+			triggerFinish = true
+			changed = true
+			break
+		}
 		if q != "" {
 			m.input = ""
 			m.entries = append(m.entries, btwEntry{kind: btwEntryUser, text: q})
@@ -341,6 +389,10 @@ func (m *BtwModalComponent) HandleInput(data string) {
 			requestRender = m.opts.RequestRender
 			changed = true
 		}
+	case m.opts.FinishEnabled && !m.streaming && !m.summarizing && m.input == "" && kb.Matches(data, tui.KBEditorDeleteCharForward):
+		// µPi: configurable Ctrl+D (on empty input) finishes a branch discussion and summarizes requirements.
+		onFinish = m.opts.OnFinish
+		triggerFinish = true
 	case kb.Matches(data, tui.KBSelectUp):
 		m.scrollOffset++
 		m.scrollVersion++
@@ -404,6 +456,10 @@ func (m *BtwModalComponent) HandleInput(data string) {
 	if changed && requestRender != nil {
 		requestRender()
 	}
+	if triggerFinish && onFinish != nil {
+		onFinish()
+		return
+	}
 	if submitQ != "" && onSubmit != nil {
 		onSubmit(submitQ)
 	}
@@ -443,7 +499,9 @@ func (m *BtwModalComponent) Render(width int) []string {
 
 	m.mu.Lock()
 	modelName := m.opts.ModelName
+	finishEnabled := m.opts.FinishEnabled
 	streaming := m.streaming
+	summarizing := m.summarizing
 	turns := m.turns
 	input := m.input
 	scrollOffset := m.scrollOffset
@@ -462,7 +520,10 @@ func (m *BtwModalComponent) Render(width int) []string {
 			modelName = "default"
 		}
 		stateBadge := t.Fg("muted", "○ ready")
-		if streaming {
+		switch {
+		case summarizing:
+			stateBadge = t.Fg("accent", "● summarizing")
+		case streaming:
 			stateBadge = t.Fg("accent", "● streaming")
 		}
 		turnWord := "turns"
@@ -502,7 +563,18 @@ func (m *BtwModalComponent) Render(width int) []string {
 	inputLine := formatBtwInputLine(input, width)
 	var footerLine string
 	if showFooter {
-		footerLine = btwTruncate(t.Fg("muted", "Enter send · ↑↓/PgUp/PgDn scroll · Esc close"), width)
+		switch {
+		case summarizing:
+			footerLine = btwTruncate(t.Fg("muted", "Summarizing agreed requirements... · Esc cancel"), width)
+		case finishEnabled:
+			finishKey := tui.ActionKeyText(tui.KBEditorDeleteCharForward)
+			if finishKey == "" {
+				finishKey = "Ctrl+D"
+			}
+			footerLine = btwTruncate(t.Fg("muted", fmt.Sprintf("Enter send · /done or %s finish & summarize · ↑↓/PgUp/PgDn scroll · Esc cancel", finishKey)), width)
+		default:
+			footerLine = btwTruncate(t.Fg("muted", "Enter send · ↑↓/PgUp/PgDn scroll · Esc close"), width)
+		}
 	}
 
 	lines := make([]string, 0, totalRows)
@@ -600,6 +672,11 @@ func formatBtwTranscript(t *tui.Theme, entries []btwEntry, streaming bool, width
 			lines = append(lines, btwTruncate(badge, width))
 		case btwEntryError:
 			lines = append(lines, btwWrap(t.Fg("error", "Error: "+e.text), width)...)
+		case btwEntryNotice:
+			if i > 0 {
+				lines = append(lines, "")
+			}
+			lines = append(lines, btwWrap(t.Fg("muted", e.text), width)...)
 		}
 	}
 	return lines

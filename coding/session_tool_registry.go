@@ -125,6 +125,14 @@ func (tool *sessionBoundTool) Execute(ctx context.Context, id string, args json.
 			if model.Input != nil {
 				supports = slices.Contains(model.Input, "image")
 			}
+			// If a dedicated vision role model is configured and supports images, allow
+			// tools like read to attach images even when the primary model is text-only.
+			if vm := session.resolveRoleModel(ctx, "vision"); vm != nil && modelSupportsImageInput(vm) {
+				supports = true
+				if vm.InputLimits != nil {
+					env.InputLimits = vm.InputLimits.Clone()
+				}
+			}
 			env.SupportsImages = &supports
 		}
 		ctx = agent.WithToolEnvironment(ctx, env)

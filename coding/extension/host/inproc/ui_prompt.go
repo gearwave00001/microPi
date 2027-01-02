@@ -361,12 +361,56 @@ func (c *askQuestionsPromptContext) AskQuestions(ctx context.Context, req extens
 	return c.ask.AskQuestions(ctx, req)
 }
 
+// µPi: branchDiscussPromptContext preserves extension.BranchDiscussUIContext across Runner.SetUIContext.
+type branchDiscussPromptContext struct {
+	*uiPromptContext
+	branch extension.BranchDiscussUIContext
+}
+
+func (c *branchDiscussPromptContext) BranchDiscuss(ctx context.Context, req extension.BranchDiscussRequest) (extension.BranchDiscussResponse, error) {
+	title := req.Title
+	if title == "" {
+		title = req.Topic
+	}
+	defer c.runner.BeginUIPrompt(extension.UIPromptKindEditor, title)()
+	return c.branch.BranchDiscuss(ctx, req)
+}
+
+// µPi: interactivePromptContext preserves both AskQuestionsUIContext and BranchDiscussUIContext.
+type interactivePromptContext struct {
+	*uiPromptContext
+	ask    extension.AskQuestionsUIContext
+	branch extension.BranchDiscussUIContext
+}
+
+func (c *interactivePromptContext) AskQuestions(ctx context.Context, req extension.AskQuestionsRequest) (extension.AskQuestionsResponse, error) {
+	defer c.runner.BeginUIPrompt(extension.UIPromptKindSelect, req.Title)()
+	return c.ask.AskQuestions(ctx, req)
+}
+
+func (c *interactivePromptContext) BranchDiscuss(ctx context.Context, req extension.BranchDiscussRequest) (extension.BranchDiscussResponse, error) {
+	title := req.Title
+	if title == "" {
+		title = req.Topic
+	}
+	defer c.runner.BeginUIPrompt(extension.UIPromptKindEditor, title)()
+	return c.branch.BranchDiscuss(ctx, req)
+}
+
 func wrapUIPromptContext(uiContext extension.UIContext, runner *Runner) extension.UIContext {
 	base := &uiPromptContext{UIContext: uiContext, runner: runner}
-	if ask, ok := uiContext.(extension.AskQuestionsUIContext); ok {
+	ask, hasAsk := uiContext.(extension.AskQuestionsUIContext)
+	branch, hasBranch := uiContext.(extension.BranchDiscussUIContext)
+	switch {
+	case hasAsk && hasBranch:
+		return &interactivePromptContext{uiPromptContext: base, ask: ask, branch: branch}
+	case hasAsk:
 		return &askQuestionsPromptContext{uiPromptContext: base, ask: ask}
+	case hasBranch:
+		return &branchDiscussPromptContext{uiPromptContext: base, branch: branch}
+	default:
+		return base
 	}
-	return base
 }
 
 var (
@@ -386,4 +430,17 @@ var (
 	_ extension.PlaceholderOmitter         = (*askQuestionsPromptContext)(nil)
 	_ extension.PrefillOmitter             = (*askQuestionsPromptContext)(nil)
 	_ extension.AskQuestionsUIContext      = (*askQuestionsPromptContext)(nil)
+
+	_ extension.UIContext              = (*branchDiscussPromptContext)(nil)
+	_ extension.BranchDiscussUIContext = (*branchDiscussPromptContext)(nil)
+
+	_ extension.UIContext                  = (*interactivePromptContext)(nil)
+	_ extension.DialogValueUIContext       = (*interactivePromptContext)(nil)
+	_ extension.WorkingMessageClearer      = (*interactivePromptContext)(nil)
+	_ extension.HiddenThinkingLabelClearer = (*interactivePromptContext)(nil)
+	_ extension.StatusClearer              = (*interactivePromptContext)(nil)
+	_ extension.PlaceholderOmitter         = (*interactivePromptContext)(nil)
+	_ extension.PrefillOmitter             = (*interactivePromptContext)(nil)
+	_ extension.AskQuestionsUIContext      = (*interactivePromptContext)(nil)
+	_ extension.BranchDiscussUIContext     = (*interactivePromptContext)(nil)
 )

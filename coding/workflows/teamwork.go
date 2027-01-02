@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -47,24 +49,30 @@ func (c *Controller) teamworkExtraChildTools(mgr *subagents.Manager, agentID, ro
 	}
 	canBashChain := roleAllowsBashChain(roleSpec, roleOK)
 
-	// µPi: expose shared agent communication board tools to both /teamwork and /swarm child workers,
-	// and bash_chain only to roles allowed to run mutating/test bash.
+	// RETRACE Blind Diff Reader must stay strictly blind (no shared board or team tools).
+	if strings.EqualFold(strings.TrimSpace(role), "RETRACE Blind Diff Reader") {
+		return nil
+	}
+
+	// µPi: expose SMAT self-managing peer tools + curated board tools to /swarm workers,
+	// and curated board tools to /teamwork workers.
 	if c.isSwarmActive() {
-		tools := []extension.ToolDefinition{
-			c.makeBoardPostTool(author),
-			c.makeBoardReadTool(),
+		// Read-only Swarm Auditor must not receive mutating SMAT or board-write tools.
+		if rt == "auditor" || strings.EqualFold(strings.TrimSpace(role), "Swarm Auditor") {
+			return []extension.ToolDefinition{
+				c.makeBoardReadTool(),
+				c.makeBoardSearchTool(),
+				c.makeTeamPeersTool(),
+			}
 		}
-		if canBashChain {
-			tools = append(tools, c.makeBashChainTool())
-		}
-		return tools
+		return c.smatChildTools(mgr, agentID, role, canBashChain)
 	}
 	if !c.isTeamworkActive() {
 		return nil
 	}
 	switch rt {
 	case "orchestrator":
-		return []extension.ToolDefinition{
+		tools := []extension.ToolDefinition{
 			c.makeTeamTaskCreateTool(),
 			c.makeTeamTaskUpdateTool(agentID),
 			c.makeTeamTaskListTool(),
@@ -72,13 +80,23 @@ func (c *Controller) teamworkExtraChildTools(mgr *subagents.Manager, agentID, ro
 			c.makeTeamMergeWorktreeTool(agentID),
 			c.makeBoardPostTool("orchestrator"),
 			c.makeBoardReadTool(),
+			c.makeBoardSearchTool(),
+			c.makeBoardEditTool("orchestrator"),
+			c.makeBoardDeleteTool("orchestrator"),
 		}
+		if c.config().Tournament.Enabled {
+			tools = append(tools, c.makeTournamentSolveTool(mgr, agentID))
+		}
+		return tools
 	default:
 		tools := []extension.ToolDefinition{
 			c.makeTeamTaskListTool(),
 			c.makeTeamTaskUpdateTool(agentID),
 			c.makeBoardPostTool(author),
 			c.makeBoardReadTool(),
+			c.makeBoardSearchTool(),
+			c.makeBoardEditTool(author),
+			c.makeBoardDeleteTool(author),
 		}
 		if canBashChain {
 			tools = append(tools, c.makeBashChainTool())
@@ -208,10 +226,16 @@ func (c *Controller) startTeamwork(ctx context.Context, objective string, seedSt
 	c.persistTeamworkGatesLocked()
 	boardPath := c.teamwork.snap.ArtifactPath
 	runDir := c.teamworkRunDir()
+	if runDir != "" {
+		_ = os.Remove(filepath.Join(runDir, "AUDIT_LEDGER.json"))
+	}
 	c.mu.Unlock()
 	c.syncActiveWorkflowTools()
 
-	orchPrompt := buildOrchestratorPrompt(trimmedObj, boardPath, runDir, planPath, tasks, cfg, false)
+	orchPrompt := appendTournamentOrchestratorNote(
+		buildOrchestratorPrompt(trimmedObj, boardPath, runDir, planPath, tasks, cfg, false),
+		c.config(),
+	)
 	res, err := mgr.Invoke(ctx, subagents.InvokeSpec{
 		TypeName: "orchestrator",
 		Role:     "Team Orchestrator",
@@ -248,6 +272,16 @@ func (c *Controller) startTeamwork(ctx context.Context, objective string, seedSt
 	return nil
 }
 
+func appendTournamentOrchestratorNote(prompt string, cfg Config) string {
+	if !cfg.Tournament.Enabled {
+		return prompt
+	}
+	return prompt + fmt.Sprintf(
+		"\n- Hard-Bug Escalation (Opt-in Tournament Best-of-N enabled, up to %d candidates): For unusually hard/ambiguous bugs or after a failed worker attempt, you may call tournament_solve(task, verify_command) to run parallel forked worktree candidates, filter by tests, and pick the cleanest RETRACE-verified winner; then integrate the winner's subagent_id via team_merge_worktree after Phase 2 gates.",
+		cfg.Tournament.EffectiveCandidates(),
+	)
+}
+
 func buildOrchestratorPrompt(objective, boardPath, runDir, planPath string, tasks []coding.TeamTaskSnapshot, cfg TeamworkConfig, restarted bool) string {
 	var b strings.Builder
 	if restarted {
@@ -268,8 +302,8 @@ func buildOrchestratorPrompt(objective, boardPath, runDir, planPath string, task
 		b.WriteString("Existing tasks on board:\n" + formatTeamTasks(tasks) + "\n")
 	}
 	b.WriteString(`4-Phase Protocol:
-- Phase 0 (Survey & Plan): If no approved plan exists, spawn parallel read-only research explorers to inspect the codebase, then decompose work into small vertical slices with exclusive file ownership per wave using team_task_create.
-- Phase 1 (Implementation Waves): Spawn parallel implementer workers (workspace: "worktree" for isolated edits; use a fresh worker on retry iterations). Encourage workers to share findings, contracts, and warnings via board_post / board_read.
+- Phase 0 (Survey & Plan): If no approved plan exists, spawn parallel read-only research explorers to inspect the codebase, then decompose work into small vertical slices with exclusive file ownership per wave using team_task_create. Post any shared interfaces, invariants, or cross-slice contracts via board_post before launching Phase 1 (for high-risk concurrency/protocol changes, run a quick pre-code challenger check on the contract first).
+- Phase 1 (Implementation Waves): Spawn parallel implementer workers (workspace: "worktree" for isolated edits; use a fresh worker on retry iterations). Instruct workers: before changing shared types, interfaces, or signatures that other slices rely on, post a brief 1-2 line contract via board_post; check board_read before editing shared interfaces or finalizing (skip board posts for completely self-contained slices).
 - Phase 2 (Adversarial Verification Gate): For each milestone, invoke three independent judges with verdict: true and wait: true:
   * invoke_subagent(type_name: "verifier", verdict: true, wait: true) — record via team_gate_record with role: "reviewer" (pass -> "APPROVE", fail or no verdict -> "REJECT").
   * invoke_subagent(type_name: "challenger", verdict: true, wait: true) — record via team_gate_record with role: "challenger" (pass -> "APPROVE", fail or no verdict -> "REJECT").
@@ -596,7 +630,7 @@ func (c *Controller) watchdogTick(ctx context.Context) bool {
 	res, err := mgr.Invoke(ctx, subagents.InvokeSpec{
 		TypeName: "orchestrator",
 		Role:     "Team Orchestrator (restarted)",
-		Prompt:   buildOrchestratorPrompt(objective, boardPath, c.teamworkRunDir(), "", tasks, cfg, true),
+		Prompt:   appendTournamentOrchestratorNote(buildOrchestratorPrompt(objective, boardPath, c.teamworkRunDir(), "", tasks, cfg, true), c.config()),
 	})
 	if err != nil {
 		c.notify()
@@ -866,7 +900,7 @@ func (c *Controller) resumeTeamwork(ctx context.Context) error {
 	c.mu.Unlock()
 	c.syncActiveWorkflowTools()
 
-	orchPrompt := buildTeamworkResumePrompt(objective, boardPath, runDir, tasks, boardNotes, gates, cfg)
+	orchPrompt := appendTournamentOrchestratorNote(buildTeamworkResumePrompt(objective, boardPath, runDir, tasks, boardNotes, gates, cfg), c.config())
 	res, err := mgr.Invoke(ctx, subagents.InvokeSpec{
 		TypeName: "orchestrator",
 		Role:     "Team Orchestrator",

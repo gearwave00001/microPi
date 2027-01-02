@@ -171,8 +171,9 @@ func TestResolveGoKeepsAMatchingGOROOT(t *testing.T) {
 
 func TestResolveGoWithoutGoIsTheSetupError(t *testing.T) {
 	selectGo(t, t.TempDir(), "")
-	if _, err := ResolveGo(); err == nil || !strings.Contains(err.Error(), "pig setup go") {
-		t.Fatalf("err = %v, want the pig setup go remedy", err)
+	// µPi: goCommand now directs users to `upi setup go`.
+	if _, err := ResolveGo(); err == nil || !strings.Contains(err.Error(), "upi setup go") {
+		t.Fatalf("err = %v, want the upi setup go remedy", err)
 	}
 }
 
@@ -292,5 +293,15 @@ func TestResolveGoKeepsAPathGoMeetingTheFloor(t *testing.T) {
 	}
 	if tc.Root != current {
 		t.Fatalf("ResolveGo root = %s, want the PATH install %s", tc.Root, current)
+	}
+}
+
+// µPi: guards that FloorRemedy directs users to `upi setup go` rather than `pig setup go`.
+func TestGoToolchainFloorRemedy(t *testing.T) {
+	old := fakeGoRoot(t, "go1.22.2")
+	tc := GoToolchain{Command: filepath.Join(old, "bin", "go"), Root: old}
+	got := tc.FloorRemedy()
+	if !strings.Contains(got, "`upi setup go`") || strings.Contains(got, "pig setup go") || strings.Contains(got, "PiG") {
+		t.Fatalf("FloorRemedy() = %q, want `upi setup go` and µPi branding", got)
 	}
 }

@@ -348,3 +348,79 @@ func TestUpiNestedModalAbortStack(t *testing.T) {
 		t.Fatal("scheduleUpiDeckAction must not fall back to synchronous execution when uiTaskCh != nil")
 	}
 }
+
+func TestUpiChromeFollowsActiveTheme(t *testing.T) {
+	prev := tui.ActiveTheme()
+	t.Cleanup(func() { tui.SetThemeInstance(prev) })
+
+	mgr := jobs.NewManager()
+	m := &InteractiveMode{
+		opts:       InteractiveModeOptions{MicroPiUI: true, BackgroundJobs: mgr},
+		statusLine: NewFooterComponent(nil, "default", nil),
+		tuiInst:    tui.NewWithOutput(io.Discard, 120, 40),
+	}
+	m.statusLine.SetCwd("/root/microPi")
+	hud := m.upiLiveHUDComponent().(*UpiLiveHUD)
+	bar := m.upiPowerlineBarComponent()
+	keyBar := m.upiKeyBarComponent()
+
+	renderFor := func(name string) (hudOut, barOut, keyOut string) {
+		th, err := tui.LoadBuiltinThemeWithMode(name, tui.TerminalColorModeTrueColor)
+		if err != nil {
+			t.Fatalf("LoadBuiltinThemeWithMode(%q): %v", name, err)
+		}
+		tui.SetThemeInstance(th)
+		return strings.Join(hud.Render(120), "\n"),
+			strings.Join(bar.Render(120), "\n"),
+			strings.Join(keyBar.Render(120), "\n")
+	}
+
+	upiHud, upiBar, upiKey := renderFor("upi-dark")
+	darkHud, darkBar, darkKey := renderFor("dark")
+	lightHud, lightBar, lightKey := renderFor("light")
+
+	// upi-dark retains its brushed gold accent (#D4A953 = 212;169;83).
+	if !strings.Contains(upiBar, "212;169;83") {
+		t.Fatalf("expected upi-dark powerline bar to use gold accent 212;169;83, got %q", upiBar)
+	}
+	// Switching to dark or light must NOT keep hardcoded gold chrome.
+	for name, out := range map[string]string{
+		"dark HUD":   darkHud,
+		"dark bar":   darkBar,
+		"dark keys":  darkKey,
+		"light HUD":  lightHud,
+		"light bar":  lightBar,
+		"light keys": lightKey,
+	} {
+		if strings.Contains(out, "212;169;83") || strings.Contains(out, "223;197;139") {
+			t.Fatalf("%s still contains hardcoded upi-dark gold RGB: %q", name, out)
+		}
+	}
+	if upiHud == darkHud || darkHud == lightHud {
+		t.Fatal("expected UpiLiveHUD ANSI output to differ across upi-dark, dark, and light themes")
+	}
+	if upiBar == darkBar || darkBar == lightBar {
+		t.Fatal("expected UpiPowerlineBar ANSI output to differ across upi-dark, dark, and light themes")
+	}
+	if upiKey == darkKey || darkKey == lightKey {
+		t.Fatal("expected UpiKeyBar ANSI output to differ across upi-dark, dark, and light themes")
+	}
+
+	// System theme, 256-color mode, and bare zero-value Theme must render without panic or hardcoded gold.
+	tui.SetThemeByName("system")
+	sysBar := strings.Join(bar.Render(120), "\n")
+	if strings.Contains(sysBar, "212;169;83") {
+		t.Fatalf("system powerline bar contains hardcoded gold: %q", sysBar)
+	}
+	th256, err := tui.LoadBuiltinThemeWithMode("dark", tui.TerminalColorMode256)
+	if err != nil {
+		t.Fatalf("LoadBuiltinThemeWithMode(dark, 256): %v", err)
+	}
+	tui.SetThemeInstance(th256)
+	if out256 := strings.Join(bar.Render(120), "\n"); out256 == "" || strings.Contains(out256, "38;2;") {
+		t.Fatalf("expected 256-color powerline bar without truecolor escapes, got %q", out256)
+	}
+	if pal := upiChromePaletteFor(&tui.Theme{}); pal.accent == "" && pal.text == "" && pal.barBg == "" {
+		t.Fatal("expected bare Theme fallback to ActiveTheme palette")
+	}
+}

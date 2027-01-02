@@ -115,7 +115,8 @@ func (t GoToolchain) BelowFloor() bool {
 // FloorRemedy is the one line that tells the user the go found is too old to
 // build extensions and how to fix it.
 func (t GoToolchain) FloorRemedy() string {
-	return fmt.Sprintf("%s at %s is older than Go %s, the minimum the extension SDK needs; run `pig setup go` (PiG then uses that toolchain in place of the older go on PATH) or install Go %s or newer from https://go.dev/dl/", t.Version(), t.Command, MinGoVersion, MinGoVersion)
+	// µPi: direct users to `upi setup go` instead of `pig setup go`.
+	return fmt.Sprintf("%s at %s is older than Go %s, the minimum the extension SDK needs; run `upi setup go` (µPi then uses that toolchain in place of the older go on PATH) or install Go %s or newer from https://go.dev/dl/", t.Version(), t.Command, MinGoVersion, MinGoVersion)
 }
 
 // ResolveGo selects the Go installation for builds: the go command on PATH, else
@@ -164,7 +165,8 @@ func goCommand() (string, GoToolchain, error) {
 	if managed, ok := managedGo(); ok {
 		return managed.Command, managed, nil
 	}
-	return "", GoToolchain{}, fmt.Errorf("go is not on PATH and no PiG-managed Go toolchain is installed; run `pig setup go`: %w", exec.ErrNotFound)
+	// µPi: direct users to `upi setup go` instead of `pig setup go`.
+	return "", GoToolchain{}, fmt.Errorf("go is not on PATH and no PiG-managed Go toolchain is installed; run `upi setup go`: %w", exec.ErrNotFound)
 }
 
 // managedGo is the toolchain `pig setup go` installed, when there is one.

@@ -79,6 +79,9 @@ func (m *InteractiveMode) setupEditorSubmitHandler(ctx context.Context) {
 	m.editor.OnSubmit = func(text string) {
 		text = widthx.JSTrim(text)
 		if text == "" {
+			// µPi: Double-Enter on an empty editor while steering/follow-up messages are queued
+			// interrupts the active turn and sends the queued message(s) immediately.
+			m.forceSendQueuedMessages(ctx)
 			return
 		}
 		// Pi recognizes the hidden commands only here, before history, compaction queueing and prompt dispatch.

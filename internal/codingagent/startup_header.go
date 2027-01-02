@@ -223,7 +223,7 @@ func drawBuiltInHeader(in builtInHeaderKey, bindings *tui.TUIKeybindingsManager,
 				themeFg(theme.Accent, "/hydra") + themeFg(theme.Dim, " · ") +
 				themeFg(theme.Accent, "/plan") + themeFg(theme.Dim, " · ") +
 				themeFg(theme.Accent, "//") + themeFg(theme.Muted, " all cmds") + themeFg(theme.Dim, " · ") +
-				themeFg(theme.Accent, "alt+a") + themeFg(theme.Muted, " activity")
+				themeFg(theme.Accent, key("app.activity.toggle")) + themeFg(theme.Muted, " activity")
 			instructions += "\n" + workflowsLine
 		}
 	}

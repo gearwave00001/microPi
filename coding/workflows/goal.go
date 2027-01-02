@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -52,6 +53,9 @@ func (c *Controller) startGoalWithCriteria(objective string, criteria []coding.G
 		initialCost:   baseCost,
 		initialTokens: baseTokens,
 	}
+	if lp := c.artifactPath("goal-audit-ledger.json"); lp != "" {
+		_ = os.Remove(lp)
+	}
 	c.persistGoalLocked()
 	c.mu.Unlock()
 	c.syncActiveWorkflowTools()
@@ -85,7 +89,11 @@ func (c *Controller) goalPinnedPrompt() string {
 	if c.activeMode != "goal" || c.goal == nil || !c.goal.snap.Active {
 		return ""
 	}
-	return formatGoalPrompt(c.goal.snap)
+	prompt := formatGoalPrompt(c.goal.snap)
+	if c.effectiveVibecodeModeLocked() != "off" {
+		prompt += "\n5. Vibecode non-destructive autonomy: on any non-destructive design choice, ambiguity, or trade-off, NEVER emit [GOAL_BLOCKED] or ask the user how to proceed — immediately execute your own recommended non-destructive option and briefly note the assumption."
+	}
+	return prompt
 }
 
 func formatGoalRound(round, maxRounds int) string {
@@ -169,6 +177,32 @@ func (c *Controller) onGoalBeforeSettle(ctx context.Context, evt *extension.Agen
 		}
 	}
 	if isGoalBlockedReply(lastText) {
+		// In Vibecode mode, do not immediately pause on a model's first non-destructive
+		// [GOAL_BLOCKED] — nudge it once to proceed with its own recommended non-destructive
+		// path, provided no guardrail (rounds/duration/cost/tokens) has been reached and the
+		// blocker is not explicitly destructive/irreversible or an external credential blocker.
+		if c.effectiveVibecodeModeLocked() != "off" &&
+			c.goal.vibeBlockerNudges < 1 &&
+			!isDestructiveOrExternalGoalBlocker(lastText) &&
+			c.goalGuardrailReasonLocked() == "" {
+			c.goal.vibeBlockerNudges++
+			c.goal.snap.Round++
+			c.persistGoalLocked()
+			c.mu.Unlock()
+			c.notify()
+			cont := true
+			drafts := append([]extension.SessionBoundaryDraft(nil), evt.Entries...)
+			drafts = append(drafts, extension.SessionBoundaryDraft{
+				Type:       extension.SessionBoundaryDraftCustomMessage,
+				CustomType: "micropi-goal-continue",
+				Content:    "[VIBECODE AUTO-DECIDE] Vibecode mode is active: do NOT pause or ask the user how to proceed on non-destructive choices or ambiguities. Immediately execute your own recommended non-destructive approach, note your assumption briefly, and finish the goal. Only emit [GOAL_BLOCKED] again if proceeding is genuinely destructive/irreversible (data loss, force-push, deleting user data) or requires missing external credentials.",
+				Display:    false,
+			})
+			return extension.AgentBeforeSettleEventResult{
+				Continue: &cont,
+				Entries:  &drafts,
+			}, true
+		}
 		c.goal.snap.Active = false
 		c.goal.snap.VerifierSummary = "Paused on blocker"
 		c.activeMode = ""
@@ -183,11 +217,9 @@ func (c *Controller) onGoalBeforeSettle(ctx context.Context, evt *extension.Agen
 		return extension.AgentBeforeSettleEventResult{}, false
 	}
 
-	// Evaluate guardrails (rounds, duration, cost).
+	// Evaluate guardrails (rounds, duration, cost, tokens).
 	g := &c.goal.snap
-	elapsed := time.Since(c.goal.startedAt)
-	if g.MaxRounds > 0 && g.Round >= g.MaxRounds {
-		reason := fmt.Sprintf("reached max rounds (%d/%d)", g.Round, g.MaxRounds)
+	if reason := c.goalGuardrailReasonLocked(); reason != "" {
 		g.Active = false
 		g.VerifierSummary = reason
 		c.activeMode = ""
@@ -200,65 +232,6 @@ func (c *Controller) onGoalBeforeSettle(ctx context.Context, evt *extension.Agen
 			ui.Notify("Goal paused: "+reason, "warning")
 		}
 		return extension.AgentBeforeSettleEventResult{}, false
-	}
-	var elapsedMs uint64
-	if elapsed > 0 {
-		elapsedMs = uint64(elapsed.Milliseconds())
-	}
-	var maxDurationMin uint64
-	if g.MaxDurationMin > 0 {
-		maxDurationMin = uint64(g.MaxDurationMin)
-	}
-	if goalDurationExceeded(elapsedMs, maxDurationMin) {
-		reason := fmt.Sprintf("reached max duration (%dm)", g.MaxDurationMin)
-		g.Active = false
-		g.VerifierSummary = reason
-		c.activeMode = ""
-		c.persistGoalLocked()
-		ui := c.lastUI
-		c.mu.Unlock()
-		c.syncActiveWorkflowTools()
-		c.notify()
-		if ui != nil {
-			ui.Notify("Goal paused: "+reason, "warning")
-		}
-		return extension.AgentBeforeSettleEventResult{}, false
-	}
-	if g.MaxCostUSD > 0 && c.sess != nil {
-		spent := c.sess.GetSessionStats().Cost - c.goal.initialCost
-		if spent >= g.MaxCostUSD {
-			reason := fmt.Sprintf("reached max cost budget ($%.2f / $%.2f)", spent, g.MaxCostUSD)
-			g.Active = false
-			g.VerifierSummary = reason
-			c.activeMode = ""
-			c.persistGoalLocked()
-			ui := c.lastUI
-			c.mu.Unlock()
-			c.syncActiveWorkflowTools()
-			c.notify()
-			if ui != nil {
-				ui.Notify("Goal paused: "+reason, "warning")
-			}
-			return extension.AgentBeforeSettleEventResult{}, false
-		}
-	}
-	if g.MaxTokens > 0 && c.sess != nil {
-		spentTokens := c.sess.GetSessionStats().Tokens.Total - c.goal.initialTokens
-		if spentTokens >= g.MaxTokens {
-			reason := fmt.Sprintf("reached max token budget (%d / %d tokens)", spentTokens, g.MaxTokens)
-			g.Active = false
-			g.VerifierSummary = reason
-			c.activeMode = ""
-			c.persistGoalLocked()
-			ui := c.lastUI
-			c.mu.Unlock()
-			c.syncActiveWorkflowTools()
-			c.notify()
-			if ui != nil {
-				ui.Notify("Goal paused: "+reason, "warning")
-			}
-			return extension.AgentBeforeSettleEventResult{}, false
-		}
 	}
 
 	g.Round++
@@ -669,12 +642,20 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 				ctrl.mu.Unlock()
 				ctrl.notify()
 
+				ledgerPath := ctrl.artifactPath("goal-audit-ledger.json")
+				ledger := loadAuditLedger(ledgerPath, "goal")
+				planRubric := ctrl.loadSessionPlanRubric()
+				_, diffHash, _ := ctrl.captureWorkspaceDiff(ctx, "")
+
 				var vp strings.Builder
-				fmt.Fprintf(&vp, "Independently verify that this /goal is genuinely complete. Assume the goal is INCOMPLETE until proven otherwise by real workspace files and real command output. Do NOT trust the claimed summary alone.\nOriginal User Request (IMMUTABLE — every requirement here must be satisfied): %s\n", origObjective)
+				fmt.Fprintf(&vp, "Independently verify that this /goal is genuinely complete against the frozen contract and real workspace evidence.\nOriginal User Request (IMMUTABLE — every requirement here must be satisfied): %s\n", origObjective)
 				if strings.TrimSpace(objective) != "" && strings.TrimSpace(objective) != origObjective {
 					fmt.Fprintf(&vp, "Agent's rewritten focus (compare strictly against Original User Request for scope shrinkage): %s\n", objective)
 				}
-				fmt.Fprintf(&vp, "Claimed summary: %s\n", input.Summary)
+				vp.WriteString("\n")
+				vp.WriteString(formatAuditContinuitySection(ledger, planRubric))
+				vp.WriteString("\n")
+				fmt.Fprintf(&vp, "Claimed summary (Do NOT trust the claimed summary alone — audit against the frozen contract and real workspace evidence, not broad adjectives here): %s\n", input.Summary)
 				if planArtifactPath != "" {
 					fmt.Fprintf(&vp, "Plan artifact (read if present): %s\n", planArtifactPath)
 				}
@@ -689,14 +670,18 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 				} else {
 					vp.WriteString("Verification commands: NONE registered — you MUST independently run relevant build/test/lint checks and inspect git status/diff and modified files to verify every requirement.\n")
 				}
-				vp.WriteString("Audit checklist (FAIL on ANY violation):\n1. Compare the workspace directly against EVERY requirement in the Original User Request (not just the agent's self-written criteria).\n2. Inspect git status, git diff, and modified/created files without editing source files.\n3. Check for shortcuts, stubs, TODO/FIXME placeholders, skipped/weakened tests, or scope shrinkage.\n4. If the claimed summary admits partial completion, deferred work, 'next steps', or 'follow-up' items that belong to the Original User Request, you MUST record decision \"fail\".\nFinish by calling the verdict tool: decision \"fail\" with every blocking finding in the summary, or \"pass\" with concrete evidence per requirement.")
+				if ctrl.config().RetraceAuditEnabled() && ctrl.sess != nil {
+					if retraceSummary := runRetraceBlindDiffSummary(ctx, mgr, ctrl.sess.CWD()); retraceSummary != "" {
+						fmt.Fprintf(&vp, "\nRETRACE Blind Backward Diff Reconstruction (computed from the diff alone without seeing the user request — reconcile against the Original User Request to catch confirmation bias or drift):\n%s\n", retraceSummary)
+					}
+				}
+				vp.WriteString("Audit checklist:\n1. Compare the workspace directly against EVERY requirement in the Original User Request and frozen plan (respecting explicit Out of Scope exclusions).\n2. Inspect git status, git diff, and modified/created files without editing source files.\n3. Check for shortcuts, stubs, TODO/FIXME placeholders, skipped/weakened tests, or scope shrinkage.\n4. Put optional hardening notes in advisory_findings (non-blocking) and record decision \"fail\" only with clause-traced blocking_findings.\nFinish by calling the verdict tool.")
 
 				res, vErr := mgr.InvokeAndWait(ctx, subagents.InvokeSpec{
-					TypeName:      "auditor",
-					Role:          "Goal Auditor",
-					ThinkingLevel: "high",
-					Prompt:        vp.String(),
-					SilentParent:  true,
+					TypeName:     "auditor",
+					Role:         "Goal Auditor",
+					Prompt:       vp.String(),
+					SilentParent: true,
 					OneShot:       true,
 					Verdict:       true,
 				})
@@ -714,6 +699,8 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 					ctrl.notify()
 					return textResult("goal_complete REJECTED: "+errMsg+"\nRetry goal_complete once the verifier can execute.", map[string]any{"passed": false, "verifierError": vErr.Error()}), nil
 				}
+				recordAuditRound(ledger, res.ID, diffHash, res.Verdict)
+				saveAuditLedger(ledgerPath, ledger)
 				if !res.Verdict.Passed() {
 					explanation := res.VerdictExplanation()
 					ctrl.mu.Lock()
@@ -726,7 +713,7 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 					ctrl.persistGoalLocked()
 					ctrl.mu.Unlock()
 					ctrl.notify()
-					return textResult("goal_complete REJECTED by independent verifier:\n"+explanation+"\nAddress every finding above and retry goal_complete.", map[string]any{"passed": false, "verdict": res.Verdict, "verifierOutput": strings.TrimSpace(res.Output)}), nil
+					return textResult("goal_complete REJECTED by independent verifier:\n"+explanation+"\nAddress ONLY the blocking findings above and retry goal_complete.", map[string]any{"passed": false, "verdict": res.Verdict, "verifierOutput": strings.TrimSpace(res.Output)}), nil
 				}
 				verifierNote = res.Verdict.Summary
 			}
@@ -742,7 +729,8 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 			ctrl.goal.snap.VerifierSummary = truncateText(verifierNote, 240)
 			ctrl.syncPlanProgressFromGoalLocked()
 			ctrl.persistGoalLocked()
-			if ctrl.activeMode == "goal" {
+			verifyStarted, verifyObj := ctrl.triggerPostFormalVerifyLocked()
+			if !verifyStarted && ctrl.activeMode == "goal" {
 				ctrl.activeMode = ""
 			}
 			ui := ctrl.lastUI
@@ -750,7 +738,9 @@ func goalCompleteTool(pi extension.API) extension.ToolDefinition {
 			ctrl.mu.Unlock()
 			ctrl.syncActiveWorkflowTools()
 			ctrl.notify()
-			if ui != nil {
+			if verifyStarted {
+				ctrl.sendPostFormalVerifyFollowUp(verifyObj)
+			} else if ui != nil {
 				ui.Notify("Goal achieved and verified.", "info")
 			}
 			return textResult("goal_complete ACCEPTED. Goal is verified and finished.\n"+verifierNote, snap), nil
@@ -792,6 +782,83 @@ func droppedIncompleteCriteria(prev, next []coding.GoalCriterionSnapshot) []codi
 		dropped = append(dropped, cr)
 	}
 	return dropped
+}
+
+// goalGuardrailReasonLocked returns a non-empty pause reason if any /goal guardrail
+// (rounds, duration, cost, tokens) has been reached. Caller must hold c.mu.
+func (c *Controller) goalGuardrailReasonLocked() string {
+	if c.goal == nil {
+		return ""
+	}
+	g := &c.goal.snap
+	if g.MaxRounds > 0 && g.Round >= g.MaxRounds {
+		return fmt.Sprintf("reached max rounds (%d/%d)", g.Round, g.MaxRounds)
+	}
+	elapsed := time.Since(c.goal.startedAt)
+	var elapsedMs uint64
+	if elapsed > 0 {
+		elapsedMs = uint64(elapsed.Milliseconds())
+	}
+	var maxDurationMin uint64
+	if g.MaxDurationMin > 0 {
+		maxDurationMin = uint64(g.MaxDurationMin)
+	}
+	if goalDurationExceeded(elapsedMs, maxDurationMin) {
+		return fmt.Sprintf("reached max duration (%dm)", g.MaxDurationMin)
+	}
+	if g.MaxCostUSD > 0 && c.sess != nil {
+		spent := c.sess.GetSessionStats().Cost - c.goal.initialCost
+		if spent >= g.MaxCostUSD {
+			return fmt.Sprintf("reached max cost budget ($%.2f / $%.2f)", spent, g.MaxCostUSD)
+		}
+	}
+	if g.MaxTokens > 0 && c.sess != nil {
+		spentTokens := c.sess.GetSessionStats().Tokens.Total - c.goal.initialTokens
+		if spentTokens >= g.MaxTokens {
+			return fmt.Sprintf("reached max token budget (%d / %d tokens)", spentTokens, g.MaxTokens)
+		}
+	}
+	return ""
+}
+
+// isDestructiveOrExternalGoalBlocker reports whether a [GOAL_BLOCKED] reply explicitly
+// cites a destructive/irreversible action or missing external credentials/service so
+// Vibecode auto-decide pauses immediately instead of nudging the agent to proceed.
+func isDestructiveOrExternalGoalBlocker(text string) bool {
+	lower := strings.ToLower(text)
+	// Strip "non-destructive" / "nondestructive" so safe phrasing does not trigger "destructive".
+	sanitized := strings.NewReplacer("non-destructive", "", "nondestructive", "").Replace(lower)
+	for _, kw := range []string{
+		"force-push",
+		"force push",
+		"git push --force",
+		"git push -f",
+		"drop database",
+		"drop table",
+		"truncate table",
+		"wipe database",
+		"production database",
+		"rm -rf",
+		"delete user data",
+		"data loss",
+		"irreversible",
+		"destructive",
+		"missing credentials",
+		"missing api key",
+		"no api key",
+		"need credentials",
+		"requires credentials",
+		"missing token",
+		"missing secret",
+		"authentication required",
+		"unreachable external",
+		"service is offline",
+	} {
+		if strings.Contains(sanitized, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 // µPi: isGoalBlockedReply reports whether an assistant reply explicitly placed [GOAL_BLOCKED]

@@ -114,6 +114,22 @@ func (sm *SessionManager) ListAllSessions(options ...SessionListOptions) ([]Sess
 	return listSessionsAcrossRootWithOptions(sm.sessionListRoot(), selected)
 }
 
+// ListAllSessionsLite returns lightweight metadata for every valid session JSONL under
+// <agentDir>/sessions/*/*.jsonl, newest message activity first, without assembling or
+// retaining AllMessagesText. Empty agentDir falls back to AgentDir().
+func ListAllSessionsLite(agentDir string, options ...SessionListOptions) ([]SessionInfo, error) {
+	if agentDir == "" {
+		agentDir = AgentDir()
+	}
+	return listSessionsAcrossRootWithOptionsMode(filepath.Join(agentDir, "sessions"), sessionListOptions(options), true)
+}
+
+// InspectSessionFileLite reads lightweight metadata for a single session JSONL file
+// without assembling or retaining AllMessagesText.
+func InspectSessionFileLite(path string) (SessionInfo, error) {
+	return summarizeSessionFileContextMode(context.Background(), path, true)
+}
+
 // sessionListRoot is the directory the All scope lists: a custom session directory itself, or the agent sessions directory that holds every project's session directory.
 func (sm *SessionManager) sessionListRoot() string {
 	if !sm.sessionDirIsCwdScoped() {
@@ -202,8 +218,28 @@ func sessionMessageText(content any) (string, bool) {
 	return "", false
 }
 
+// sessionMessageContentValid validates content with the exact same accept/drop rules as sessionMessageText without assembling text strings or slices.
+func sessionMessageContentValid(content any) bool {
+	switch c := content.(type) {
+	case string:
+		return true
+	case []any:
+		for _, block := range c {
+			if block == nil {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // summarizeSessionFileContext ports buildSessionInfo of packages/coding-agent/src/core/session-manager.ts. Pi's code throws, and so omits the session, when a session_info name is neither absent nor a string, when a message entry has no message object, and when a user or assistant message's content is neither a string nor an array of objects.
 func summarizeSessionFileContext(ctx context.Context, path string) (SessionInfo, error) {
+	return summarizeSessionFileContextMode(ctx, path, false)
+}
+
+func summarizeSessionFileContextMode(ctx context.Context, path string, skipTexts bool) (SessionInfo, error) {
 	if err := ctx.Err(); err != nil {
 		return SessionInfo{}, err
 	}
@@ -211,22 +247,27 @@ func summarizeSessionFileContext(ctx context.Context, path string) (SessionInfo,
 	if err != nil {
 		return SessionInfo{}, err
 	}
-	return summarizeSessionFileWith(ctx, path, st, true)
+	return summarizeSessionFileWithMode(ctx, path, st, true, skipTexts)
 }
 
 // summaryPartial is the fold of the picker summary over a run of whole lines. Partials of consecutive ranges merge in file order into the serial fold; a noHeader range assumes the header was seen earlier.
 type summaryPartial struct {
-	header   map[string]any
-	noHeader bool
-	count    int
-	name     string
-	last     float64
-	first    string
-	texts    []string
+	header    map[string]any
+	noHeader  bool
+	skipTexts bool
+	count     int
+	name      string
+	last      float64
+	first     string
+	texts     []string
 }
 
 func newSummaryPartial(noHeader bool) *summaryPartial {
-	return &summaryPartial{noHeader: noHeader, last: math.NaN()}
+	return newSummaryPartialMode(noHeader, false)
+}
+
+func newSummaryPartialMode(noHeader, skipTexts bool) *summaryPartial {
+	return &summaryPartial{noHeader: noHeader, skipTexts: skipTexts, last: math.NaN()}
 }
 
 // fork returns a copy whose appends never touch p's backing array.
@@ -248,7 +289,9 @@ func (p *summaryPartial) merge(q *summaryPartial, nameSeen bool) {
 	if p.first == "" {
 		p.first = q.first
 	}
-	p.texts = append(p.texts, q.texts...)
+	if !p.skipTexts {
+		p.texts = append(p.texts, q.texts...)
+	}
 }
 
 func nanToZero(v float64) float64 {
@@ -347,6 +390,13 @@ func (p *summaryPartial) feedDecoded(line []byte, hasHeader bool, sawName *bool)
 	if !math.IsNaN(activity) {
 		p.last = math.Max(nanToZero(p.last), activity)
 	}
+	needText := !p.skipTexts || (p.first == "" && role == "user")
+	if !needText {
+		if !sessionMessageContentValid(message["content"]) {
+			return errSessionDropped
+		}
+		return nil
+	}
 	text, ok := sessionMessageText(message["content"])
 	if !ok {
 		return errSessionDropped
@@ -354,7 +404,9 @@ func (p *summaryPartial) feedDecoded(line []byte, hasHeader bool, sawName *bool)
 	if text == "" {
 		return nil
 	}
-	p.texts = append(p.texts, text)
+	if !p.skipTexts {
+		p.texts = append(p.texts, text)
+	}
 	if p.first == "" && role == "user" {
 		p.first = text
 	}
@@ -437,7 +489,14 @@ func (p *summaryPartial) feedMessageLine(line []byte) (done bool, err error) {
 		}
 		activity = jsDateValue(entryTimestamp, hasTimestamp)
 	}
-	text, ok, known := summaryContentText(content)
+	needText := !p.skipTexts || (p.first == "" && roleText == "user")
+	var text string
+	var valid, known bool
+	if needText {
+		text, valid, known = summaryContentText(content)
+	} else {
+		valid, known = summaryContentValid(content)
+	}
 	if !known {
 		return false, nil
 	}
@@ -445,17 +504,44 @@ func (p *summaryPartial) feedMessageLine(line []byte) (done bool, err error) {
 	if !math.IsNaN(activity) {
 		p.last = math.Max(nanToZero(p.last), activity)
 	}
-	if !ok {
+	if !valid {
 		return true, errSessionDropped
 	}
-	if text == "" {
+	if !needText || text == "" {
 		return true, nil
 	}
-	p.texts = append(p.texts, text)
+	if !p.skipTexts {
+		p.texts = append(p.texts, text)
+	}
 	if p.first == "" && roleText == "user" {
 		p.first = text
 	}
 	return true, nil
+}
+
+// summaryContentValid validates the content member raw identically to summaryContentText without decoding text strings or allocating slices.
+func summaryContentValid(raw []byte) (ok, known bool) {
+	switch raw[0] {
+	case '"':
+		return true, true
+	case '[':
+	default:
+		return false, true
+	}
+	for i := skipJSONSpace(raw, 1); i < len(raw) && raw[i] != ']'; {
+		end := skipJSONValue(raw, i)
+		if end < 0 {
+			return false, false
+		}
+		if raw[i] == 'n' {
+			return false, true
+		}
+		i = skipJSONSpace(raw, end)
+		if i < len(raw) && raw[i] == ',' {
+			i = skipJSONSpace(raw, i+1)
+		}
+	}
+	return true, true
 }
 
 // summaryContentText is sessionMessageText of the content member raw, decoding only the text of its text blocks. known is false when a
@@ -602,7 +688,7 @@ func scanParallel(ctx context.Context, f *os.File, p *summaryPartial, start, end
 	errs := make([]error, len(parts))
 	var wg sync.WaitGroup
 	for i := range parts {
-		parts[i] = newSummaryPartial(true)
+		parts[i] = newSummaryPartialMode(true, p.skipTexts)
 		if i == 0 {
 			parts[0] = p.fork()
 		}
@@ -644,6 +730,10 @@ func lastNewlineEnd(f *os.File, lo, size int64) int64 {
 }
 
 func summarizeSessionFileWith(ctx context.Context, path string, st os.FileInfo, fast bool) (SessionInfo, error) {
+	return summarizeSessionFileWithMode(ctx, path, st, fast, false)
+}
+
+func summarizeSessionFileWithMode(ctx context.Context, path string, st os.FileInfo, fast, skipTexts bool) (SessionInfo, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return SessionInfo{}, err
@@ -658,13 +748,14 @@ func summarizeSessionFileWith(ctx context.Context, path string, st os.FileInfo, 
 	}()
 
 	size := st.Size()
+	cache := summaryCacheStoreFor(skipTexts)
 	var base *summaryPartial
 	var baseOff int64
 	if fast {
-		base, baseOff = summaryCacheCatchUp(f, path, st)
+		base, baseOff = cache.catchUp(f, path, st)
 	}
 	if base == nil {
-		base, baseOff = newSummaryPartial(false), 0
+		base, baseOff = newSummaryPartialMode(false, skipTexts), 0
 	}
 	// Cacheable state ends at the last newline; a final unterminated fragment is folded into a fork.
 	cut := baseOff
@@ -674,7 +765,7 @@ func summarizeSessionFileWith(ctx context.Context, path string, st os.FileInfo, 
 	sawName := false
 	if cut > baseOff {
 		if err = scanParallel(ctx, f, base, baseOff, cut, fast, &sawName); err == nil && fast && ctx.Err() == nil {
-			summaryCachePut(f, path, st, base, cut)
+			cache.put(f, path, st, base, cut)
 		}
 	}
 	p := base
@@ -717,7 +808,9 @@ func (p *summaryPartial) finish(path string, st os.FileInfo) (SessionInfo, error
 	if info.FirstMessage == "" {
 		info.FirstMessage = noMessagesText
 	}
-	info.AllMessagesText = strings.Join(p.texts, " ")
+	if !p.skipTexts {
+		info.AllMessagesText = strings.Join(p.texts, " ")
+	}
 	return info, nil
 }
 

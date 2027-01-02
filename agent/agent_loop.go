@@ -618,7 +618,13 @@ func (r *loopRun) requestStream(observation *ai.StreamObservation, streamFn Stre
 	requestStarted := time.Now()
 	// lazy.ts reads the clock for a setup error's timestamp, then the stream it creates reads its own start: two reads.
 	streamStarted := time.Now()
-	stream, err := streamFn(r.ctx, r.model, transcript, streamOpts)
+	streamCtx := r.ctx
+	var cancelStream context.CancelFunc
+	if h.cfg.LoopDetector != nil {
+		streamCtx, cancelStream = context.WithCancel(r.ctx)
+		defer cancelStream()
+	}
+	stream, err := streamFn(streamCtx, r.model, transcript, streamOpts)
 	observation.Yield()
 	if err != nil && !h.agentLifecycle {
 		return nil, nil, err, nil
@@ -664,7 +670,7 @@ func (r *loopRun) requestStream(observation *ai.StreamObservation, streamFn Stre
 		}
 		return errorAssistant, nil, nil, nil
 	}
-	message, calls, err = h.consumeStreamWithEarly(r.readerContext(), stream, r.model, r.thinking, early)
+	message, calls, err = h.consumeStreamWithEarly(r.readerContext(), stream, r.model, r.thinking, early, cancelStream)
 	return message, calls, nil, err
 }
 

@@ -284,21 +284,102 @@ func sameContextMessages(returned, visible []extension.AgentMessage) bool {
 	return true
 }
 
-// extensionProviderRequestHook emits before_provider_request with the
-// provider's final wire payload; a handler may return a replacement.
-func (s *Session) extensionProviderRequestHook(payload any, _ *ai.Model) (any, error) {
+// ProviderGuard delegates outbound provider hook checks for a session that
+// runs without its own extensions (such as a child subagent session).
+type ProviderGuard struct {
+	CheckRequest func(ctx context.Context, payload any, model *ai.Model, cwd string) (any, error)
+	CheckHeaders func(ctx context.Context, headers ai.ProviderHeaders, model *ai.Model, cwd string) (ai.ProviderHeaders, error)
+}
+
+func providerHookMeta(model *ai.Model, cwd string) extension.ProviderHookMeta {
+	meta := extension.ProviderHookMeta{CWD: cwd}
+	if model != nil {
+		meta.Provider = model.ProviderMeta.ProviderID
+		if meta.Provider == "" && model.Provider != nil {
+			meta.Provider = model.Provider.ID()
+		}
+		meta.API = string(model.ProviderMeta.API)
+		meta.Model = model.ID
+	}
+	return meta
+}
+
+// CheckProviderRequest runs this session's before_provider_request hook (and
+// any delegated ProviderGuard) for the supplied payload, model, and workspace CWD.
+func (s *Session) CheckProviderRequest(ctx context.Context, payload any, model *ai.Model, cwd string) (any, error) {
+	if s == nil {
+		return payload, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cwd == "" {
+		cwd = s.CWD()
+	}
+	if model == nil {
+		model = s.Model()
+	}
 	runner := s.currentRunner()
-	if runner == nil || !runner.HasHandlers(icodingagent.EventBeforeProviderRequest) {
-		return payload, nil
+	if runner != nil && runner.HasHandlers(icodingagent.EventBeforeProviderRequest) {
+		hookCtx := extension.WithProviderHookMeta(ctx, providerHookMeta(model, cwd))
+		result, err := runner.EmitBeforeProviderRequest(hookCtx, payload)
+		if err != nil {
+			return nil, err
+		}
+		if result != nil {
+			payload = result
+		}
 	}
-	result, err := runner.EmitBeforeProviderRequest(context.Background(), payload)
-	if err != nil {
-		return nil, err
+	if s.providerGuard != nil && s.providerGuard.CheckRequest != nil {
+		guarded, err := s.providerGuard.CheckRequest(ctx, payload, model, cwd)
+		if err != nil {
+			return nil, err
+		}
+		if guarded != nil {
+			payload = guarded
+		}
 	}
-	if result == nil {
-		return payload, nil
+	return payload, nil
+}
+
+// CheckProviderHeaders runs this session's before_provider_headers hook (and
+// any delegated ProviderGuard) for the supplied headers, model, and workspace CWD.
+func (s *Session) CheckProviderHeaders(ctx context.Context, headers ai.ProviderHeaders, model *ai.Model, cwd string) (ai.ProviderHeaders, error) {
+	if s == nil {
+		return headers, nil
 	}
-	return result, nil
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cwd == "" {
+		cwd = s.CWD()
+	}
+	if model == nil {
+		model = s.Model()
+	}
+	runner := s.currentRunner()
+	if runner != nil && runner.HasHandlers(icodingagent.EventBeforeProviderHeaders) {
+		hookCtx := extension.WithProviderHookMeta(ctx, providerHookMeta(model, cwd))
+		var err error
+		headers, err = runner.EmitBeforeProviderHeaders(hookCtx, headers)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if s.providerGuard != nil && s.providerGuard.CheckHeaders != nil {
+		var err error
+		headers, err = s.providerGuard.CheckHeaders(ctx, headers, model, cwd)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return headers, nil
+}
+
+// extensionProviderRequestHook emits before_provider_request with the
+// provider's final wire payload; a handler may return a replacement or veto.
+func (s *Session) extensionProviderRequestHook(payload any, model *ai.Model) (any, error) {
+	return s.CheckProviderRequest(context.Background(), payload, model, s.CWD())
 }
 
 // extensionProviderResponseHook awaits observers before the provider consumes its response.
@@ -336,11 +417,11 @@ func (s *Session) extensionProviderStreamEventHook(ctx context.Context, data any
 // extensionProviderHeadersHook emits before_provider_headers on the merged
 // request headers (sdk.ts buildRequestOptions.transformHeaders).
 func (s *Session) extensionProviderHeadersHook(ctx context.Context, headers ai.ProviderHeaders) (ai.ProviderHeaders, error) {
-	runner := s.currentRunner()
-	if runner == nil || !runner.HasHandlers(icodingagent.EventBeforeProviderHeaders) {
-		return headers, nil
-	}
-	return runner.EmitBeforeProviderHeaders(ctx, headers)
+	return s.CheckProviderHeaders(ctx, headers, s.Model(), s.CWD())
+}
+
+func (s *Session) extensionProviderHeadersHookForModel(ctx context.Context, headers ai.ProviderHeaders, model *ai.Model) (ai.ProviderHeaders, error) {
+	return s.CheckProviderHeaders(ctx, headers, model, s.CWD())
 }
 
 // extensionEventHook runs on the agent goroutine for every agent event,

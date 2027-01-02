@@ -58,6 +58,22 @@ func ListAllSessions(agentDir string) ([]SessionInfo, error) {
 	return out, nil
 }
 
+// ListAllSessionsLite lists lightweight metadata for all valid session JSONL files across all
+// project directories under agentDir/sessions, ordered newest activity first, without assembling
+// or retaining AllMessagesText. Empty agentDir falls back to DefaultAgentDir().
+func ListAllSessionsLite(agentDir string) ([]SessionInfo, error) {
+	if agentDir == "" {
+		agentDir = DefaultAgentDir()
+	}
+	return icodingagent.ListAllSessionsLite(agentDir)
+}
+
+// InspectSessionFileLite reads lightweight metadata for a single session JSONL file without
+// assembling or retaining AllMessagesText.
+func InspectSessionFileLite(path string) (SessionInfo, error) {
+	return icodingagent.InspectSessionFileLite(path)
+}
+
 // ListSessionsForCWD lists all valid session JSONL files for cwd under agentDir, ordered newest activity first.
 // Empty agentDir falls back to DefaultAgentDir().
 func ListSessionsForCWD(cwd, agentDir string) ([]SessionInfo, error) {

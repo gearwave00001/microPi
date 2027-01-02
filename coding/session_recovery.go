@@ -3,11 +3,14 @@ package coding
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/MichaelKinsy/PiG/agent"
 	"github.com/MichaelKinsy/PiG/ai"
+	"github.com/MichaelKinsy/PiG/coding/extension"
 	icodingagent "github.com/MichaelKinsy/PiG/internal/codingagent"
 	"github.com/MichaelKinsy/PiG/internal/codingagent/compaction"
 )
@@ -328,13 +331,29 @@ func (s *Session) handlePostAgentRun(ctx context.Context) (bool, error) {
 			}
 			return !s.agentRunAborted(ctx), nil
 		}
+		fellBack, err := s.tryModelFallback(ctx, message)
+		if err != nil {
+			return false, err
+		}
+		if fellBack {
+			s.failedResponse.Store(message)
+			if s.agentRunAborted(ctx) {
+				s.finishCancelledRetry()
+			}
+			return !s.agentRunAborted(ctx), nil
+		}
 	}
 	if s.agentRunAborted(ctx) {
 		s.finishCancelledRetry()
 		return false, nil
 	}
 	if message.StopReason == ai.StopReasonError || s.isRetryableEmptyResponse(message) {
-		if attempt := s.retryAttempt.Swap(0); attempt > 0 {
+		attempt := s.retryAttempt.Swap(0)
+		wasFallback := s.fallbackActive.Swap(false)
+		if attempt > 0 || wasFallback {
+			if attempt == 0 {
+				attempt = 1
+			}
 			finalError := message.ErrorMessage
 			if finalError == "" && s.isRetryableEmptyResponse(message) {
 				finalError = emptyResponseRetryError
@@ -455,9 +474,413 @@ func (s *Session) willRetryEmptyResponse(message *agent.AssistantMessage) bool {
 	retryCfg := s.SettingsManager().GetRetrySettings()
 	nextAttempt := int(s.retryAttempt.Load()) + 1
 	if !retryCfg.Enabled || nextAttempt > retryCfg.MaxRetries {
-		return false
+		return s.hasAvailableModelFallback() && s.isRetryableEmptyResponse(message)
 	}
 	return s.isRetryableEmptyResponse(message)
+}
+
+func modelFallbackKey(m *ai.Model) string {
+	if m == nil {
+		return ""
+	}
+	p := strings.ToLower(strings.TrimSpace(providerID(m)))
+	id := strings.ToLower(strings.TrimSpace(m.ID))
+	if p == "" {
+		return id
+	}
+	return p + "/" + id
+}
+
+func (s *Session) resetFallbackTried() {
+	s.fallbackMu.Lock()
+	clear(s.fallbackTried)
+	s.fallbackGen++
+	s.fallbackMu.Unlock()
+}
+
+// hasAvailableModelFallback reports whether settings.modelFallbacks has at least
+// one resolvable entry not yet tried in the current failure chain.
+func (s *Session) hasAvailableModelFallback() bool {
+	if s.services == nil || s.SettingsManager() == nil {
+		return false
+	}
+	fallbacks := s.SettingsManager().GetModelFallbacks()
+	if len(fallbacks) == 0 {
+		return false
+	}
+	curKey := modelFallbackKey(s.Model())
+	s.fallbackMu.Lock()
+	defer s.fallbackMu.Unlock()
+	for _, raw := range fallbacks {
+		spec := strings.TrimSpace(raw)
+		if spec == "" || spec == "(none)" || spec == "(inherit)" {
+			continue
+		}
+		candidate := s.resolveFallbackModel(spec)
+		if candidate == nil {
+			continue
+		}
+		key := modelFallbackKey(candidate)
+		if key == "" || key == curKey {
+			continue
+		}
+		if _, tried := s.fallbackTried[key]; tried {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// resolveRoleModel resolves a configured system role model (e.g. "vision", "compaction")
+// from settings.modelRoles and verifies auth. Returns nil if unset, unavailable, or unauthenticated.
+func (s *Session) resolveRoleModel(ctx context.Context, role string) *ai.Model {
+	if s == nil || s.services == nil || s.SettingsManager() == nil {
+		return nil
+	}
+	spec := s.SettingsManager().GetModelRole(role)
+	if spec == "" {
+		return nil
+	}
+	candidate := s.resolveFallbackModel(spec)
+	if candidate == nil {
+		return nil
+	}
+	if s.modelRuntime != nil {
+		if err := s.checkModelAuth(ctx, candidate); err != nil {
+			return nil
+		}
+	}
+	return candidate
+}
+
+func modelSupportsImageInput(m *ai.Model) bool {
+	if m == nil {
+		return false
+	}
+	if m.Input != nil {
+		return slices.Contains(m.Input, "image")
+	}
+	return m.Capabilities.SupportsImages
+}
+
+func userContentHasImage(content any) bool {
+	switch blocks := content.(type) {
+	case ai.UserContentBlocks:
+		for _, b := range blocks {
+			if _, isImg := b.(ai.ImageContent); isImg {
+				return true
+			}
+		}
+	case []ai.UserContentBlock:
+		for _, b := range blocks {
+			if _, isImg := b.(ai.ImageContent); isImg {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func messageHasImageContent(msg ai.Message) bool {
+	switch m := msg.(type) {
+	case ai.UserMessage:
+		return userContentHasImage(m.Content)
+	case *ai.UserMessage:
+		return m != nil && userContentHasImage(m.Content)
+	case ai.ToolResultMessage:
+		for _, b := range m.Content {
+			if _, isImg := b.(ai.ImageContent); isImg {
+				return true
+			}
+		}
+	case *ai.ToolResultMessage:
+		if m == nil {
+			return false
+		}
+		for _, b := range m.Content {
+			if _, isImg := b.(ai.ImageContent); isImg {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type skipVisionRoutingKey struct{}
+
+func withSkipVisionRouting(ctx context.Context) context.Context {
+	return context.WithValue(ctx, skipVisionRoutingKey{}, true)
+}
+
+// transcriptNeedsVisionModel reports whether this request should be routed to the
+// dedicated vision role model: true when the active turn (messages after the last
+// assistant reply) carries image content, or when the active model cannot accept
+// images and any message in the transcript carries image content.
+func transcriptNeedsVisionModel(transcript ai.TranscriptContext, activeModel *ai.Model) bool {
+	msgs := transcript.Messages()
+	if len(msgs) == 0 {
+		return false
+	}
+	// Check the current turn (trailing user / tool-result messages since last assistant message).
+	for i := len(msgs) - 1; i >= 0; i-- {
+		switch msgs[i].(type) {
+		case ai.AssistantMessage, *ai.AssistantMessage:
+			goto checkTextOnly
+		}
+		if messageHasImageContent(msgs[i]) {
+			return true
+		}
+	}
+checkTextOnly:
+	// If the active model is text-only, also route if any earlier message still carries an image.
+	if !modelSupportsImageInput(activeModel) {
+		for _, msg := range msgs {
+			if messageHasImageContent(msg) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// visionRoleStreamFn transparently routes image-bearing turns to settings.modelRoles.vision
+// when configured and authenticated, leaving pure text turns on the active model.
+func visionRoleStreamFn(next agent.StreamFn, session func() *Session) agent.StreamFn {
+	return func(ctx context.Context, model *ai.Model, transcript ai.TranscriptContext, options ai.StreamOptions) (*ai.AssistantMessageEventStream, error) {
+		if skip, _ := ctx.Value(skipVisionRoutingKey{}).(bool); !skip {
+			if s := session(); s != nil && transcriptNeedsVisionModel(transcript, model) {
+				vm := s.resolveRoleModel(ctx, "vision")
+				var visionRoleThinking ai.ThinkingLevel
+				if sm := s.SettingsManager(); sm != nil {
+					visionRoleThinking = sm.GetModelRoleThinkingLevel("vision")
+				}
+				if vm == nil && visionRoleThinking != "" {
+					vm = model
+				}
+				if vm != nil && (!ai.ModelsAreEqual(model, vm) || visionRoleThinking != "") {
+					// Avoid leaking the primary provider's API key, cost rates, or thinking flags to the vision model.
+					if !strings.EqualFold(providerID(model), providerID(vm)) {
+						options.APIKey = ""
+					}
+					options.ModelCost = vm.CostRates()
+					options.GoogleThinking = nil
+					options.ThinkingEnabled = nil
+					lvl := s.ThinkingLevel()
+					if visionRoleThinking != "" {
+						lvl = ai.ModelThinkingLevel(visionRoleThinking)
+					} else if sm := s.SettingsManager(); sm != nil {
+						if perModel := sm.GetModelThinkingLevel(providerID(vm), vm.ID); perModel != "" {
+							lvl = ai.ModelThinkingLevel(perModel)
+						}
+					}
+					clamped := ai.ClampThinkingLevel(vm, lvl)
+					options.Thinking = clamped.ReasoningOption()
+					options.IsReasoning = vm.ProviderMeta.Reasoning || vm.Capabilities.MaxThinking != ""
+					if clamped == ai.ThinkingOff {
+						if vm.ProviderMeta.API == ai.APIGoogleGenerativeAI || vm.ProviderMeta.API == ai.APIGoogleVertex {
+							options.GoogleThinking = &ai.GoogleThinkingOptions{Enabled: false}
+						} else {
+							options.ThinkingEnabled = new(false)
+						}
+					}
+					model = vm
+				}
+			}
+		}
+		return next(ctx, model, transcript, options)
+	}
+}
+
+// resolveFallbackModel resolves a "provider/model" or bare "model" string from
+// the session's model runtime or registry.
+func (s *Session) resolveFallbackModel(spec string) *ai.Model {
+	spec = strings.TrimSpace(spec)
+	if spec == "" || spec == "(none)" || spec == "(inherit)" {
+		return nil
+	}
+	if prov, id, ok := strings.Cut(spec, "/"); ok {
+		prov = strings.TrimSpace(prov)
+		id = strings.TrimSpace(id)
+		if prov == "" || id == "" {
+			return nil
+		}
+		if s.modelRuntime != nil {
+			if m := s.modelRuntime.GetModel(prov, id); m != nil {
+				return m
+			}
+			for _, m := range s.modelRuntime.GetAvailableSnapshot() {
+				if m != nil && strings.EqualFold(providerID(m), prov) && strings.EqualFold(m.ID, id) {
+					return m
+				}
+			}
+		}
+		if s.modelRegistry != nil {
+			if m := s.modelRegistry.Find(prov, id); m != nil {
+				return m
+			}
+		}
+		return nil
+	}
+	// Bare model ID: prefer the active model's provider, then any available snapshot.
+	if cur := s.Model(); cur != nil && s.modelRuntime != nil {
+		if m := s.modelRuntime.GetModel(providerID(cur), spec); m != nil {
+			return m
+		}
+	}
+	if s.modelRuntime != nil {
+		for _, m := range s.modelRuntime.GetAvailableSnapshot() {
+			if m != nil && strings.EqualFold(m.ID, spec) {
+				return m
+			}
+		}
+	}
+	return nil
+}
+
+// tryModelFallback switches the session to the next available, authenticated
+// model in settings.modelFallbacks after retries on the current model are
+// exhausted. Expects s.mu to be held on entry and returns with s.mu held.
+func (s *Session) tryModelFallback(ctx context.Context, message *agent.AssistantMessage) (bool, error) {
+	if s.services == nil || s.SettingsManager() == nil || s.agentRunAborted(ctx) {
+		return false, nil
+	}
+	fallbacks := s.SettingsManager().GetModelFallbacks()
+	if len(fallbacks) == 0 {
+		return false, nil
+	}
+
+	cur := s.Model()
+	failedLabel := "current model"
+	if cur != nil {
+		if p := providerID(cur); p != "" {
+			failedLabel = p + "/" + cur.ID
+		} else if cur.ID != "" {
+			failedLabel = cur.ID
+		}
+	}
+
+	// Mark the failing model as tried and snapshot fallbackGen so a concurrent manual
+	// SetModel aborts this fallback instead of being overwritten.
+	s.fallbackMu.Lock()
+	if s.fallbackTried == nil {
+		s.fallbackTried = make(map[string]struct{})
+	}
+	if curKey := modelFallbackKey(cur); curKey != "" {
+		s.fallbackTried[curKey] = struct{}{}
+	}
+	gen := s.fallbackGen
+	s.fallbackMu.Unlock()
+
+	// Unlock s.mu while performing auth checks and model switch (which may emit
+	// extension events or acquire other locks), mirroring prepareRetry.
+	s.mu.Unlock()
+	var chosen *ai.Model
+	for slotIdx, raw := range fallbacks {
+		if s.agentRunAborted(ctx) {
+			break
+		}
+		spec := strings.TrimSpace(raw)
+		if spec == "" || spec == "(none)" || spec == "(inherit)" {
+			continue
+		}
+		candidate := s.resolveFallbackModel(spec)
+		if candidate == nil {
+			continue
+		}
+		key := modelFallbackKey(candidate)
+		s.fallbackMu.Lock()
+		if s.fallbackGen != gen {
+			s.fallbackMu.Unlock()
+			s.mu.Lock()
+			return false, nil
+		}
+		_, alreadyTried := s.fallbackTried[key]
+		s.fallbackMu.Unlock()
+		if alreadyTried {
+			continue
+		}
+		if s.modelRuntime != nil {
+			if err := s.checkModelAuth(ctx, candidate); err != nil {
+				continue
+			}
+		}
+		if s.agentRunAborted(ctx) {
+			break
+		}
+		s.fallbackMu.Lock()
+		if s.fallbackGen != gen {
+			s.fallbackMu.Unlock()
+			s.mu.Lock()
+			return false, nil
+		}
+		if s.fallbackTried == nil {
+			s.fallbackTried = make(map[string]struct{})
+		}
+		s.fallbackTried[key] = struct{}{}
+		s.fallbackMu.Unlock()
+
+		// Switch model for this session WITHOUT persisting over the user's global default,
+		// honoring ctx cancellation during model_select hooks and any per-slot thinking override.
+		var fbThinking *ai.ModelThinkingLevel
+		if sm := s.SettingsManager(); sm != nil {
+			if lv := sm.GetModelRoleThinkingLevel(fmt.Sprintf("fallback:%d", slotIdx)); lv != "" {
+				ml := ai.ClampThinkingLevel(candidate, ai.ModelThinkingLevel(lv))
+				fbThinking = &ml
+			}
+		}
+		complete, err := s.beginModelChangeWithThinking(ctx, candidate, extension.ModelSelectSourceCycle, fbThinking)
+		if err != nil {
+			continue
+		}
+		if complete != nil {
+			complete()
+		}
+		chosen = candidate
+		break
+	}
+	s.mu.Lock()
+	if chosen == nil || s.agentRunAborted(ctx) {
+		return false, nil
+	}
+
+	// Omit the failed attempt BEFORE mutating retry state or emitting AutoRetryStartEvent.
+	if err := s.omitRecoveryAttempt(message); err != nil {
+		return false, err
+	}
+
+	nextLabel := chosen.ID
+	if p := providerID(chosen); p != "" {
+		nextLabel = p + "/" + chosen.ID
+	}
+	errSummary := strings.TrimSpace(message.ErrorMessage)
+	if errSummary == "" && s.isRetryableEmptyResponse(message) {
+		errSummary = emptyResponseRetryError
+	}
+	if len(errSummary) > 120 {
+		errSummary = errSummary[:117] + "..."
+	}
+	notice := fmt.Sprintf("Model %s failed; falling back to %s", failedLabel, nextLabel)
+	if errSummary != "" {
+		notice = fmt.Sprintf("Model %s failed (%s); falling back to %s", failedLabel, errSummary, nextLabel)
+	}
+
+	// Give the fallback model a fresh retry budget (retryAttempt = 0) while marking
+	// fallbackActive = true so noteAssistantMessageEnd / finishCancelledRetry always
+	// emit a balanced AutoRetryEndEvent to close the retry/fallback banner.
+	maxAttempts := s.SettingsManager().GetRetrySettings().MaxRetries
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	s.retryAttempt.Store(0)
+	s.fallbackActive.Store(true)
+	s.emitEvent(agent.AutoRetryStartEvent{
+		Attempt:      1,
+		MaxAttempts:  maxAttempts,
+		DelayMs:      0,
+		ErrorMessage: notice,
+	})
+	return true, nil
 }
 
 func (s *Session) takePendingRetryDecision(message *agent.AssistantMessage) (ai.RetryDecision, bool) {
@@ -473,7 +896,12 @@ func (s *Session) takePendingRetryDecision(message *agent.AssistantMessage) (ai.
 
 // finishCancelledRetry ends an in-progress retry sequence after an abort.
 func (s *Session) finishCancelledRetry() {
-	if attempt := s.retryAttempt.Swap(0); attempt > 0 {
+	attempt := s.retryAttempt.Swap(0)
+	wasFallback := s.fallbackActive.Swap(false)
+	if attempt > 0 || wasFallback {
+		if attempt == 0 {
+			attempt = 1
+		}
 		s.emitEvent(agent.AutoRetryEndEvent{Success: false, Attempt: int(attempt), FinalError: "Retry cancelled"})
 	}
 }
@@ -501,7 +929,11 @@ func (s *Session) noteAssistantMessageEnd(message *agent.AssistantMessage) assis
 	}
 	if message.StopReason != ai.StopReasonError && !s.isRetryableEmptyResponse(message) {
 		note.retryEnded = s.retryAttempt.Swap(0)
+		if s.fallbackActive.Swap(false) && note.retryEnded == 0 {
+			note.retryEnded = 1
+		}
 		s.mediaLimits.resetRetries()
+		s.resetFallbackTried()
 	}
 	return note
 }

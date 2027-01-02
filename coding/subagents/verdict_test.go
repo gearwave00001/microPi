@@ -502,3 +502,60 @@ func TestVerdictToolCustomRoleAllowlist(t *testing.T) {
 		})
 	}
 }
+
+// µPi: guards structured clause-traced blocking_findings / advisory_findings validation on the
+// verdict tool and ensures SilentParent: true OneShot subagents do not leak background-job
+// completion steers into the parent session.
+func TestVerdictStructuredFindingsAndSilentParentEnd(t *testing.T) {
+	t.Run("pass rejects blocking_findings but allows advisory_findings", func(t *testing.T) {
+		calls := 0
+		script := &verdictScript{handler: func(_ ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
+			calls++
+			if calls == 1 {
+				return []ai.AssistantContentBlock{ai.ToolCall{
+					ID:   "v-bad",
+					Name: "verdict",
+					Arguments: map[string]any{
+						"decision": "pass",
+						"summary":  "looks ok",
+						"blocking_findings": []map[string]any{{
+							"clause_ref": "R1",
+							"evidence":   "actually broken",
+						}},
+					},
+				}}
+			}
+			return []ai.AssistantContentBlock{ai.ToolCall{
+				ID:   "v-ok",
+				Name: "verdict",
+				Arguments: map[string]any{
+					"decision":          "pass",
+					"summary":           "All frozen clauses verified.",
+					"advisory_findings": []string{"Consider stricter DTO bounds in future slice."},
+				},
+			}}
+		}}
+		rootSess, _ := newTestRootSessionWithProvider(t, t.TempDir(), t.TempDir(), script)
+		mgr := ForSession(rootSess)
+		res, err := mgr.InvokeAndWait(context.Background(), InvokeSpec{
+			TypeName:     "auditor",
+			Role:         "Scoped Judge",
+			Prompt:       "audit",
+			OneShot:      true,
+			SilentParent: true,
+			Verdict:      true,
+		})
+		if err != nil {
+			t.Fatalf("InvokeAndWait: %v", err)
+		}
+		if !res.Verdict.Passed() || len(res.Verdict.AdvisoryFindings) != 1 {
+			t.Fatalf("unexpected verdict: %+v", res.Verdict)
+		}
+		if calls != 2 {
+			t.Fatalf("calls = %d, want 2 (first pass-with-blockers rejected)", calls)
+		}
+		if rootSess.Agent().HasQueuedSteering() {
+			t.Fatal("SilentParent OneShot judge leaked a background-job steer into parent steering queue")
+		}
+	})
+}

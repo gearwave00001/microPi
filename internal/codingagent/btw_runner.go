@@ -12,6 +12,7 @@ import (
 
 	"github.com/MichaelKinsy/PiG/agent"
 	"github.com/MichaelKinsy/PiG/ai"
+	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/internal/codingagent/tools"
 )
 
@@ -27,8 +28,10 @@ type BtwCallbacks struct {
 // BtwRunner manages an isolated, read-only side-conversation agent forked from a parent agent's
 // completed-turn prefix for KV-cache reuse without mutating parent state or session persistence.
 type BtwRunner struct {
-	sideAgent *agent.Agent
-	callbacks BtwCallbacks
+	sideAgent        *agent.Agent
+	callbacks        BtwCallbacks
+	branchContext    string
+	initialPrefixLen int
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
@@ -50,6 +53,27 @@ type BtwRunner struct {
 // function, API key resolver, provider hooks, and completed-turn message prefix into an ephemeral
 // side agent.
 func NewBtwRunner(parent *agent.Agent, callbacks BtwCallbacks) (*BtwRunner, error) {
+	return NewBtwRunnerWithContext(parent, "", callbacks)
+}
+
+// SetModel overrides the side-conversation agent's model and clamps its thinking level
+// (used when modelRoles.btw or subagents.tiers.fast is configured).
+func (r *BtwRunner) SetModel(m *ai.Model, thinking ai.ThinkingLevel) {
+	if r == nil || r.sideAgent == nil || m == nil {
+		return
+	}
+	cp := *m
+	r.sideAgent.SetModel(&cp)
+	target := r.sideAgent.ThinkingLevel()
+	if thinking != "" {
+		target = ai.ModelThinkingLevel(thinking)
+	}
+	r.sideAgent.SetThinkingLevel(ai.ClampThinkingLevel(&cp, target))
+}
+
+// NewBtwRunnerWithContext creates a BtwRunner optionally seeded with branch-discussion context
+// injected into the first side-conversation turn (preserving KV-cache prefix reuse on the parent messages).
+func NewBtwRunnerWithContext(parent *agent.Agent, branchContext string, callbacks BtwCallbacks) (*BtwRunner, error) {
 	if parent == nil {
 		return nil, errors.New("btw: parent agent is nil")
 	}
@@ -100,12 +124,14 @@ func NewBtwRunner(parent *agent.Agent, callbacks BtwCallbacks) (*BtwRunner, erro
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	r := &BtwRunner{
-		sideAgent:  sideAgent,
-		callbacks:  callbacks,
-		baseCtx:    baseCtx,
-		baseCancel: baseCancel,
-		closeCh:    make(chan struct{}),
-		cbCh:       make(chan func(), 64),
+		sideAgent:        sideAgent,
+		callbacks:        callbacks,
+		branchContext:    strings.TrimSpace(branchContext),
+		initialPrefixLen: len(sideAgent.MessagesSnapshot()),
+		baseCtx:          baseCtx,
+		baseCancel:       baseCancel,
+		closeCh:          make(chan struct{}),
+		cbCh:             make(chan func(), 64),
 	}
 	go r.runCallbacks()
 	r.unsub = sideAgent.Subscribe(r.handleEvent)
@@ -156,7 +182,7 @@ func (r *BtwRunner) Send(question string) error {
 
 	prompt := trimmed
 	if isFirst {
-		prompt = wrapFirstBtwQuestion(trimmed)
+		prompt = wrapFirstBtwQuestion(trimmed, r.branchContext)
 	}
 
 	go func() {
@@ -200,6 +226,151 @@ func (r *BtwRunner) Send(question string) error {
 	}()
 
 	return nil
+}
+
+// Summarize runs a final synchronous turn on the branch-conversation side agent to distill
+// the agreed requirements and decisions from the discussion into a concise response.
+func (r *BtwRunner) Summarize(ctx context.Context, instruction string) (string, error) {
+	if r == nil {
+		return "", errors.New("btw: runner is nil")
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return "", errors.New("btw: runner is closed")
+	}
+	if r.inFlight {
+		r.mu.Unlock()
+		return "", errors.New("btw: turn already in flight")
+	}
+	r.inFlight = true
+	turnCtx, turnCancel := context.WithCancel(r.baseCtx)
+	if ctx != nil {
+		stop := context.AfterFunc(ctx, turnCancel)
+		defer stop()
+	}
+	r.turnCancel = turnCancel
+	r.turnWg.Add(1)
+	r.mu.Unlock()
+
+	defer func() {
+		turnCancel()
+		r.mu.Lock()
+		r.inFlight = false
+		r.turnCancel = nil
+		r.mu.Unlock()
+		r.turnWg.Done()
+	}()
+
+	prompt := strings.TrimSpace(instruction)
+	if prompt == "" {
+		prompt = defaultBranchSummarizePrompt
+	}
+
+	prevLen := len(r.sideAgent.MessagesSnapshot())
+	err := r.sideAgent.Prompt(turnCtx, prompt)
+	msgs := r.sideAgent.MessagesSnapshot()
+
+	var tail []agent.AgentMessage
+	if len(msgs) > prevLen {
+		tail = msgs[prevLen:]
+	}
+	if turnErr := r.resolveTurnError(err, tail); turnErr != nil {
+		return "", turnErr
+	}
+	summary := extractAssistantReplyText(tail)
+	if summary == "" {
+		return "", errors.New("btw: summarize turn returned empty output")
+	}
+	return summary, nil
+}
+
+// Transcript returns the user and assistant turns recorded during this side conversation
+// (excluding the inherited parent prefix).
+func (r *BtwRunner) Transcript() []extension.BranchDiscussTurn {
+	if r == nil || r.sideAgent == nil {
+		return nil
+	}
+	msgs := r.sideAgent.MessagesSnapshot()
+	if len(msgs) <= r.initialPrefixLen {
+		return nil
+	}
+	var out []extension.BranchDiscussTurn
+	for _, m := range msgs[r.initialPrefixLen:] {
+		if m.User != nil {
+			txt := stripBtwWrapper(extractUserMessageText(m.User))
+			if txt != "" {
+				out = append(out, extension.BranchDiscussTurn{Role: "user", Text: txt})
+			}
+		} else if m.Assistant != nil {
+			txt := extractSingleAssistantText(m.Assistant)
+			if txt != "" {
+				out = append(out, extension.BranchDiscussTurn{Role: "assistant", Text: txt})
+			}
+		}
+	}
+	return out
+}
+
+const defaultBranchSummarizePrompt = `<branch-discussion-summarize>
+The user is satisfied with this branch discussion and ready to lock the requirements.
+Summarize ONLY the concrete decisions, rules, edge cases, constraints, and explicit non-goals agreed upon during this discussion.
+Write concise, direct technical prose (bulleted clauses where helpful) suitable as the authoritative answer to the pending clarification question. Do not include conversational filler.
+</branch-discussion-summarize>`
+
+func extractAssistantReplyText(tail []agent.AgentMessage) string {
+	var parts []string
+	for _, m := range tail {
+		if m.Assistant == nil {
+			continue
+		}
+		if txt := extractSingleAssistantText(m.Assistant); txt != "" {
+			parts = append(parts, txt)
+		}
+	}
+	return strings.TrimSpace(strings.Join(parts, "\n\n"))
+}
+
+func extractSingleAssistantText(a *agent.AssistantMessage) string {
+	if a == nil {
+		return ""
+	}
+	var b strings.Builder
+	for _, blk := range a.Content {
+		if tc, ok := blk.(ai.TextContent); ok && tc.Text != "" {
+			b.WriteString(tc.Text)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func extractUserMessageText(u *agent.UserMessage) string {
+	if u == nil {
+		return ""
+	}
+	switch c := u.Content.(type) {
+	case ai.UserText:
+		return strings.TrimSpace(string(c))
+	case ai.UserContentBlocks:
+		var b strings.Builder
+		for _, blk := range c {
+			if tc, ok := blk.(ai.TextContent); ok {
+				b.WriteString(tc.Text)
+			}
+		}
+		return strings.TrimSpace(b.String())
+	default:
+		return ""
+	}
+}
+
+func stripBtwWrapper(text string) string {
+	for _, endTag := range []string{"</branch-discussion-context>", "</btw-side-conversation>"} {
+		if idx := strings.LastIndex(text, endTag); idx >= 0 {
+			text = strings.TrimSpace(text[idx+len(endTag):])
+		}
+	}
+	return strings.TrimSpace(text)
 }
 
 // Close aborts any in-flight side-conversation turn, unsubscribes event listeners, and waits
@@ -430,7 +601,15 @@ func (w *btwIsolatedTool) PrepareArguments(raw json.RawMessage) (json.RawMessage
 	return raw, nil
 }
 
-func wrapFirstBtwQuestion(question string) string {
+func wrapFirstBtwQuestion(question, branchContext string) string {
+	if branchContext != "" {
+		return "<btw-side-conversation>\n" +
+			"This is an ephemeral, read-only branch discussion started to explore an open design ambiguity with the user.\n" +
+			"Help the user explore trade-offs, edge cases, and codebase constraints using only read-only inspection. Do not modify files or run mutating commands.\n" +
+			"</btw-side-conversation>\n\n" +
+			"<branch-discussion-context>\n" + branchContext + "\n</branch-discussion-context>\n\n" +
+			question
+	}
 	return "<btw-side-conversation>\n" +
 		"This is an ephemeral, read-only side conversation started via /btw.\n" +
 		"Answer concisely using only read-only inspection. Do not modify files or run mutating commands.\n" +

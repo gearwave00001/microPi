@@ -37,16 +37,31 @@ func (s *Session) runDefaultCompaction(ctx context.Context, prep compaction.Comp
 // cached prefix continues, and the function it returns makes the summary. ahead is a summary made while the agent works
 // (compaction-ahead.ts): its retries are not shown, and its second part runs in the background.
 func (s *Session) defaultCompaction(ctx context.Context, prep compaction.CompactionPreparation, model *ai.Model, customInstructions, reason string, ahead bool) func(context.Context) (compaction.CompactionResult, error) {
+	// Skip cached-prefix reuse if a dedicated compaction role model is configured
+	// (avoid eager auth lookup here; resolve lazily inside the returned closure).
+	hasCompactionRole := s.services != nil && s.SettingsManager() != nil && s.SettingsManager().GetModelRole("compaction") != ""
+	var compactionRoleThinking ai.ThinkingLevel
+	if s.services != nil && s.SettingsManager() != nil {
+		compactionRoleThinking = s.SettingsManager().GetModelRoleThinkingLevel("compaction")
+	}
 	var next *nextRequest
 	var nextErr error
-	if reason != "overflow" && compaction.CachedPrefixEnabled() {
+	if !hasCompactionRole && compactionRoleThinking == "" && reason != "overflow" && compaction.CachedPrefixEnabled() {
 		next, nextErr = s.nextRequest(ctx, prep)
 	}
 	return func(ctx context.Context) (compaction.CompactionResult, error) {
+		if hasCompactionRole {
+			if cm := s.resolveRoleModel(ctx, "compaction"); cm != nil && !ai.ModelsAreEqual(model, cm) {
+				model = cm
+			}
+		}
 		// Resolve the request only when Pi summarizes itself: routing may call models or fail.
 		request, err := s.prepareSummarizationRequest(ctx, model)
 		if err != nil {
 			return compaction.CompactionResult{}, err
+		}
+		if compactionRoleThinking != "" && request.model != nil {
+			request.thinkingLevel = ai.ClampThinkingLevel(request.model, ai.ModelThinkingLevel(compactionRoleThinking))
 		}
 		// µPi: Pi's own summary sits beside the user's messages (session-manager.ts userMessagesBefore): it need not restate them
 		// (agent-session.ts _runDefaultCompaction, keptUserMessagesInstruction).
@@ -138,7 +153,7 @@ func (s *Session) compactOnCachedPrefix(ctx context.Context, prep compaction.Com
 	options.APIKey = request.apiKey
 	options.Headers = ai.ProviderHeadersFromStrings(request.headers)
 	options.Env = maps.Clone(request.env)
-	return compaction.CompactOnCachedPrefix(ctx, prep, compaction.CachedPrefixRequest{
+	return compaction.CompactOnCachedPrefix(withSkipVisionRouting(ctx), prep, compaction.CachedPrefixRequest{
 		Messages:  next.messages,
 		Model:     request.model,
 		Options:   options,
@@ -177,6 +192,12 @@ func withoutDeletedHeaders(headers ai.ProviderHeaders) map[string]string {
 // prepareSummarizationRequest resolves the summary model and its request auth (agent-session.ts:560 _getSummarizationRequestAuth).
 func (s *Session) prepareSummarizationRequest(ctx context.Context, model *ai.Model) (summarizationRequest, error) {
 	thinking := s.ThinkingLevel()
+	if model != nil && s.services != nil && s.SettingsManager() != nil && !ai.ModelsAreEqual(model, s.Model()) {
+		if perModel := s.SettingsManager().GetModelThinkingLevel(providerID(model), model.ID); perModel != "" {
+			thinking = ai.ModelThinkingLevel(perModel)
+		}
+		thinking = ai.ClampThinkingLevel(model, thinking)
+	}
 	// Pi's getAuth rejects with the signal's reason when the signal is already aborted (resolve.ts:33-44), before any request exists. A caller-owned Go provider has no getAuth: it is not called once the signal has aborted, with the same reason (pinned by TestCompactCancelsSynchronouslyFromStartEvent).
 	if ctx.Err() != nil {
 		return summarizationRequest{model: model, thinkingLevel: thinking}, abortSignalReason(ctx)

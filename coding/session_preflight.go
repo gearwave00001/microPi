@@ -84,8 +84,8 @@ func (s *Session) prepareRun(ctx context.Context, trigger extension.BeforeAgentS
 		s.applyPromptToolLoadout(s.admittedToolNames(run.SelectedTools))
 		return nil, err
 	}
-	// µPi: skip local docsearch auto-recall while SSH remote routing is active or docsearch is skipped (e.g. ephemeral worktrees).
-	if !s.remoteActive() && !s.skipDocsearch {
+	// µPi: skip local docsearch auto-recall while SSH remote routing is active, docsearch is skipped (e.g. ephemeral worktrees), or project context is withheld.
+	if !s.remoteActive() && !s.skipDocsearch && !s.noProjectContext {
 		run.Messages = icodingagent.DocsearchRecallMessages(ctx, s.CWD(), trigger, run.Messages)
 	}
 	p.run, p.systemPrompt, p.messages = run, run.SystemPrompt, run.Messages
@@ -94,7 +94,11 @@ func (s *Session) prepareRun(ctx context.Context, trigger extension.BeforeAgentS
 
 // NormalizeImages applies the image profile of the limits model (the physical model of the latest virtual-selection response, else the selected model) after before_agent_start has completed (agent-session.ts:2037). It is the last step of the preparation, so it also takes the pending nextTurn messages for the run, as _prepareRun does after it normalizes the images (agent-session.ts:1914-1925). The held messages are flushed after that (:1852-1853), so a nextTurn message queued while they are emitted, such as one a Session listener sends, waits for the next run.
 func (p *PreparedPrompt) NormalizeImages() {
-	p.content = icodingagent.NormalizePromptContent(p.content, p.session.SettingsManager().GetImageAutoResize(), p.session.limitsModel(), p.session.processImage)
+	limitsModel := p.session.limitsModel()
+	if vm := p.session.resolveRoleModel(context.Background(), "vision"); vm != nil && modelSupportsImageInput(vm) {
+		limitsModel = vm
+	}
+	p.content = icodingagent.NormalizePromptContent(p.content, p.session.SettingsManager().GetImageAutoResize(), limitsModel, p.session.processImage)
 	p.takeNextTurn()
 }
 

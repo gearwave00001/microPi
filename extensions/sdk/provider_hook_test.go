@@ -1,14 +1,19 @@
 package sdk
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 )
 
 // TestProviderHookReply pins what a before_provider_request or before_provider_headers handler's reply carries: Pi's runner sends the payload the handlers left
-// (a returned value replaces it, an in-place edit changes it) and ignores a headers handler's result (runner.ts emitBeforeProviderRequest, emitBeforeProviderHeaders).
+// (a returned value replaces it, an in-place edit changes it) and ignores a headers handler's result except explicit {block: true, reason?} vetoes (runner.ts emitBeforeProviderRequest, emitBeforeProviderHeaders; Issue #107).
 func TestProviderHookReply(t *testing.T) {
 	sent := func() any { return map[string]any{"model": "m", "n": float64(1)} }
+	vetoStruct := struct {
+		Block  bool   `json:"block"`
+		Reason string `json:"reason"`
+	}{Block: true, Reason: "blocked struct"}
 	for _, tc := range []struct {
 		name   string
 		event  string
@@ -20,8 +25,14 @@ func TestProviderHookReply(t *testing.T) {
 		{"payload edited in place is the reply", "before_provider_request", map[string]any{"model": "m", "n": float64(1), "edit": "x"}, nil, map[string]any{"model": "m", "n": float64(1), "edit": "x"}},
 		{"payload member changed in place is the reply", "before_provider_request", map[string]any{"model": "other", "n": float64(1)}, nil, map[string]any{"model": "other", "n": float64(1)}},
 		{"a returned value replaces the payload and the edit of the old one is dropped", "before_provider_request", map[string]any{"edit": "x"}, map[string]any{"new": true}, map[string]any{"new": true}},
+		{"a payload veto result is preserved", "before_provider_request", map[string]any{"model": "m"}, map[string]any{"block": true, "reason": "no egress"}, map[string]any{"block": true, "reason": "no egress"}},
 		{"a payload that is no object or list is no reply", "before_provider_request", "text", nil, nil},
 		{"headers are always the object the handler left", "before_provider_headers", map[string]any{"x-a": "b"}, map[string]any{"ignored": true}, map[string]any{"x-a": "b"}},
+		{"headers preserve map veto result", "before_provider_headers", map[string]any{"x-a": "b"}, map[string]any{"block": true, "reason": "denied"}, map[string]any{"block": true, "reason": "denied"}},
+		{"headers preserve raw JSON veto result", "before_provider_headers", map[string]any{"x-a": "b"}, json.RawMessage(`{"block":true,"reason":"raw denied"}`), json.RawMessage(`{"block":true,"reason":"raw denied"}`)},
+		{"headers preserve struct veto result", "before_provider_headers", map[string]any{"x-a": "b"}, vetoStruct, vetoStruct},
+		{"headers ignore block=false result", "before_provider_headers", map[string]any{"x-a": "b"}, map[string]any{"block": false, "reason": "ok"}, map[string]any{"x-a": "b"}},
+		{"headers ignore extra-key object with block=true", "before_provider_headers", map[string]any{"x-a": "b"}, map[string]any{"block": true, "x-extra": "1"}, map[string]any{"x-a": "b"}},
 		{"an event with no headers replies an empty object", "before_provider_headers", nil, nil, map[string]any{}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

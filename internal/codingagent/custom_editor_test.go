@@ -160,9 +160,10 @@ func TestAppKeybindingIsTheClosedSetOfAppKeybindingDefinitions(t *testing.T) {
 			t.Errorf("%q has no keybinding definition", id)
 		}
 	}
-	// µPi: upstream's 43 plus the five job hub keybindings (app.jobs.hub, up, down, stop, message).
-	if len(seen) != 48 {
-		t.Errorf("%d app keybindings, want the 43 properties of upstream AppKeybindings and µPi's 5 job hub keybindings", len(seen))
+	// µPi: upstream's 43 plus the five job hub keybindings (app.jobs.hub, up, down, stop, message),
+	// app.activity.toggle, and the four deck tab keybindings (app.deck.chat, jobs, models, settings).
+	if len(seen) != 53 {
+		t.Errorf("%d app keybindings, want the 43 properties of upstream AppKeybindings and µPi's 10 keybindings", len(seen))
 	}
 	for id := range appKeybindingDefinitions {
 		if !seen[AppKeybinding(id)] {

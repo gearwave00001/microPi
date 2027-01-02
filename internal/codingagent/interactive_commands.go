@@ -580,6 +580,7 @@ func (m *InteractiveMode) buildSlashContext(ctx context.Context) *SlashContext {
 			return false
 		},
 		ShowSettingsSelector: m.runModalSettingsSelector,
+		ShowModelsMenu:       m.openUpiModelsOverlay,
 		PreviewTheme:         m.previewTheme,
 		ThemeSelection: func() string {
 			if selection := m.getThemeSelection(); selection != nil {
@@ -1435,6 +1436,7 @@ func (m *InteractiveMode) openBtwModal(initialQuestion string) error {
 	if err != nil {
 		return err
 	}
+	m.applyBtwRoleModel(runner)
 
 	m.btwMu.Lock()
 	stopped := m.btwStopped

@@ -13,7 +13,7 @@ func TestDesktopResourceLoaderOptionsHonorsDisablePatterns(t *testing.T) {
 	agentDir := t.TempDir()
 
 	opts := DesktopResourceLoaderOptions(cwd, agentDir)
-	for _, want := range []string{"builtin:mcp", "builtin:subagents", "builtin:workflows", "builtin:memory", "builtin:fastxiv", "builtin:ollama-cloud", "builtin:websearch"} {
+	for _, want := range []string{"builtin:mcp", "builtin:subagents", "builtin:workflows", "builtin:ollama-cloud", "builtin:websearch"} {
 		if !slices.Contains(opts.AdditionalExtensionPaths, want) {
 			t.Fatalf("default paths %v missing %q", opts.AdditionalExtensionPaths, want)
 		}

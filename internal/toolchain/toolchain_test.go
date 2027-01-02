@@ -178,7 +178,8 @@ func TestGoFallsBackToTheManagedToolchain(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("PIG_HOME", root)
 	t.Setenv("PATH", t.TempDir())
-	if _, err := Go(); err == nil || !strings.Contains(err.Error(), "pig setup go") {
+	// µPi: goCommand now directs users to `upi setup go`.
+	if _, err := Go(); err == nil || !strings.Contains(err.Error(), "upi setup go") {
 		t.Fatalf("err = %v, want the setup hint", err)
 	}
 	managed := filepath.Join(ManagedGoRoot(root), "bin", exeName("go"))

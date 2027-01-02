@@ -85,6 +85,11 @@ var appKeybindingRows = [...]appKeybindingRow{
 	{id: "app.session.new", description: "Start a new session"},
 	{id: "app.session.tree", description: "Open session tree"},
 	{id: "app.jobs.hub", description: "Open background jobs", keys: []KeyID{"alt+j"}},
+	{id: "app.activity.toggle", description: "Toggle Live Activity drawer", keys: []KeyID{"alt+a"}},
+	{id: "app.deck.chat", description: "Focus Chat tab", keys: []KeyID{"alt+1"}},
+	{id: "app.deck.jobs", description: "Open Fullscreen Hub tab", keys: []KeyID{"alt+2"}},
+	{id: "app.deck.models", description: "Open /model manager", keys: []KeyID{"alt+3"}},
+	{id: "app.deck.settings", description: "Open /settings menu", keys: []KeyID{"alt+4"}},
 	{id: "app.jobs.up", description: "Select the job above in the job hub", keys: []KeyID{"k"}},
 	{id: "app.jobs.down", description: "Select the job below in the job hub", keys: []KeyID{"j"}},
 	{id: "app.jobs.stop", description: "Stop the selected job in the job hub", keys: []KeyID{"x"}},
@@ -156,7 +161,7 @@ var appKeybindingOrder = []string{
 	"app.model.cycleForward", "app.model.cycleBackward", "app.model.select", "app.tools.expand",
 	"app.thinking.toggle", "app.session.toggleNamedFilter", "app.editor.external", "app.message.copy",
 	"app.message.followUp", "app.message.dequeue", "app.clipboard.pasteImage", "app.session.new", "app.session.tree",
-	"app.jobs.hub", "app.jobs.up", "app.jobs.down", "app.jobs.stop", "app.jobs.message", "app.session.fork", "app.session.resume",
+	"app.jobs.hub", "app.activity.toggle", "app.deck.chat", "app.deck.jobs", "app.deck.models", "app.deck.settings", "app.jobs.up", "app.jobs.down", "app.jobs.stop", "app.jobs.message", "app.session.fork", "app.session.resume",
 	"app.tree.foldOrUp", "app.tree.unfoldOrDown",
 	"app.tree.editLabel", "app.tree.toggleLabelTimestamp", "app.session.togglePath",
 	"app.session.toggleSort", "app.session.rename", "app.session.delete", "app.session.deleteNoninvasive",
@@ -473,6 +478,96 @@ func (km *KeybindingsManager) Reload() {
 	km.syncToTUI()
 }
 
+// GetActionKeysString returns the active keybinding(s) for action as a comma-separated string
+// (e.g. "alt+a"), or "none" if explicitly unbound.
+func (km *KeybindingsManager) GetActionKeysString(action string) string {
+	if km == nil {
+		return ""
+	}
+	keys := km.GetKeys(action)
+	if len(keys) == 0 {
+		return "none"
+	}
+	return strings.Join(keys, ", ")
+}
+
+// SetActionKeys updates an action's keybinding(s) live and persists keybindings.json when a
+// config path is configured. Accepts a comma-separated list of key IDs (e.g. "alt+j, ctrl+j"),
+// "none"/"off" to disable the binding, or ""/"default" to reset to the built-in default.
+func (km *KeybindingsManager) SetActionKeys(action, raw string) error {
+	if km == nil {
+		return fmt.Errorf("keybindings manager unavailable")
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "default") {
+		delete(km.userBindings, action)
+	} else if strings.EqualFold(trimmed, "none") || strings.EqualFold(trimmed, "off") {
+		km.userBindings[action] = []KeyID{}
+	} else {
+		parts := strings.Split(trimmed, ",")
+		keys := make([]KeyID, 0, len(parts))
+		for _, p := range parts {
+			k := strings.ToLower(strings.TrimSpace(p))
+			if k == "" {
+				continue
+			}
+			if !isKeyID(k) {
+				return fmt.Errorf("invalid key %q (examples: alt+a, ctrl+j, f2, shift+tab, none)", k)
+			}
+			keys = append(keys, KeyID(k))
+		}
+		if len(keys) == 0 {
+			return fmt.Errorf("empty keybinding (use a key like alt+a, or 'none' to disable)")
+		}
+		km.userBindings[action] = normalizeKeys(keys)
+	}
+	km.rebuild()
+	km.syncToTUI()
+	return km.saveToFile()
+}
+
+func (km *KeybindingsManager) saveToFile() error {
+	if km.configPath == "" {
+		return nil
+	}
+	raw := map[string]any{}
+	if existing, err := os.ReadFile(km.configPath); err == nil {
+		existing = bytes.TrimPrefix(existing, []byte("\xef\xbb\xbf"))
+		_ = jsjson.Unmarshal(existing, &raw)
+		if raw == nil {
+			raw = map[string]any{}
+		}
+	}
+	// Preserve $schema if present; rewrite all action keys from userBindings.
+	out := map[string]any{}
+	if schema, ok := raw["$schema"]; ok {
+		out["$schema"] = schema
+	}
+	for action, keys := range km.userBindings {
+		switch len(keys) {
+		case 0:
+			out[action] = []string{}
+		case 1:
+			out[action] = string(keys[0])
+		default:
+			list := make([]string, len(keys))
+			for i, k := range keys {
+				list[i] = string(k)
+			}
+			out[action] = list
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(km.configPath), 0o755); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(out, "", "  ")
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	return atomicfile.WriteFile(km.configPath, data, 0o600)
+}
+
 // loadKeybindingsFile is upstream KeybindingsManager.loadFromFile: a missing or unreadable file, a parse error and a value
 // that is not an object (loadRawConfig answers undefined) yield no user bindings; a leading BOM is stripped.
 func loadKeybindingsFile(path string) map[string][]KeyID {
@@ -613,12 +708,16 @@ func (km *KeybindingsManager) Matches(input, action string) bool {
 	return false
 }
 
-// isGenericPrintableKeyID reports whether keyID is a single printable char
-// (e.g. x, the job hub's stop key), alt+<single printable char> (e.g. alt+v)
-// or shift+<letter> (e.g. shift+l, the uppercase letter in legacy mode,
-// keys.ts:1184), the forms upstream decodes generically. Named keys such as
-// alt+enter or shift+tab have a multi-rune suffix and are excluded.
+// isGenericPrintableKeyID reports whether keyID denotes input that belongs to
+// the focused editor rather than an app action: a single printable char (e.g.
+// x, the job hub's stop key), alt+<single printable char> (e.g. alt+v),
+// shift+<letter> (e.g. shift+l, the uppercase letter in legacy mode,
+// keys.ts:1184), or a named input key that inserts/edits text (space, tab,
+// shift+space). Named non-text keys such as alt+enter or shift+tab are excluded.
 func isGenericPrintableKeyID(keyID string) bool {
+	if keyID == tui.Key.Space || keyID == tui.Key.Tab || keyID == tui.Key.Shift(tui.Key.Space) {
+		return true
+	}
 	if len([]rune(keyID)) == 1 {
 		return true
 	}

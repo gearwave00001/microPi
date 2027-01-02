@@ -889,3 +889,26 @@ Links the Lean 4 specification in [`formal/ChatRecall.lean`](./ChatRecall.lean) 
 2. **Session Isolation:** Each tool invocation resolves `sessionManager` exclusively from the caller's execution context (`ctx`), so main sessions and subagent sessions can never cross-read each other's logs.
 3. **Read-Only Purity:** Neither `chat_search` nor `chat_read` mutates `SessionManager`; both are safe in read-only modes (`/plan`, `/review`) and under concurrent tool execution.
 4. **Excluded (`tdd-only`) surface:** Snippet centering/ellipsis formatting, exact BM25/phrase tie-breaking weights, and prompt-hint wording are verified via unit tests rather than Lean proofs.
+
+---
+
+## Vibecode Mode (`formal/Vibecode.lean`, ADR-0002)
+
+| Lean Symbol | Production File & Symbol | Seam / Atomicity Assumption |
+|---|---|---|
+| `Vibecode.Mode` | `coding/workflows/config.go: VibecodeConfig.EffectiveMode` + `coding/workflows/vibecode.go: effectiveVibecodeModeLocked` / `setVibecodeMode` (`off` / `suggest` / `auto`) | Persisted global default in `settings.json` (`vibecode.mode`), overridden in-memory per session by `/vibe` under `c.mu`. |
+| `Vibecode.isAutonomousWorkflow` | `coding/workflows/vibecode.go: isAutonomousVibecodeWorkflow` | Closed allowlist (`hydra`, `goal`, `teamwork`, `swarm`, `autoresearch`); hard-excludes `architect`, `grill-me`, `plan`. |
+| `Vibecode.Config` | `coding/workflows/config.go: VibecodeConfig` + `internal/codingagent/upi_settings_menu.go` | Read under `c.configLocked()`; edited in `/settings` Tab `8: Vibecode`. Negative cap values fall back to safe defaults (never `0`/unlimited). |
+| `Vibecode.allowAskQuestion` | `coding/workflows/vibecode.go: checkVibecodeAskQuestionToolCall` | Invoked in `OnReadOnlyTransparentToolCall`; blocks `ask_question` fail-closed whenever `vibecodeMode == auto`. |
+| `Vibecode.dispatchToolActive` | `coding/workflows/state.go: syncActiveWorkflowTools` | Enables `vibecode_dispatch` (`DefaultActive: false`) iff `vibecodeMode != off && !isSubagent`; zero prompt/tool overhead when `off`. |
+| `Vibecode.withinCap` | `coding/workflows/vibecode.go: vibecodeWithinCapU32` (`gpi.json` target) | Checked under `c.mu` before dispatch and incremented on accepted dispatch. |
+| `Vibecode.tryDispatch` / `step (.dispatch ...)` | `coding/workflows/vibecode.go: executeVibecodeDispatch` | Holds `c.mu` across mode/activeWorkflow/`vibecodeStartingWorkflow`/cap/cooldown checks; releases `c.mu` only during blocking `suggest` UI prompt and model switch, then re-checks state and commits atomically under `c.mu` before starting the workflow. |
+| `Vibecode.acquireLease` / `releaseLease` | `coding/workflows/vibecode.go: acquireVibecodeModelLease` / `releaseModelLease` | Records `(savedModel, switchedModel)` only after `sess.SetModel` succeeds; on unavailable model emits warning and leaves lease `nil`. On workflow end/stop/abort, restores `savedModel` iff `sameAIModel` (`ID` and `ProviderMeta.ProviderID`) matches `switchedModel`. On `/vibe off` (or settings-driven `off`) during an active workflow, folds `coordLease` into `workflowLease` so `endWorkflow` restores the original base model. |
+| `Vibecode.step .startUserTurn` | `coding/workflows/extension.go: OnBeforeAgentStart` (`onVibecodeUserTurnStart`) | Resets `dispatchesThisTurn = 0` and `declinedThisTurn = false` under `c.mu` only when `activeMode == ""` (idle user turn, not synthetic workflow follow-ups); syncs coordinator lease and active workflow tools on mode changes. |
+| `Vibecode.step .endWorkflow` | `coding/workflows/state.go` (`syncActiveWorkflowTools`) / `coding/workflows/vibecode.go` (`releaseVibecodeWorkflowLease`) | Releases `workflowLease` under `c.mu` whenever a Vibecode-dispatched workflow exits. |
+
+### Atomicity Assumptions & Excluded (`tdd-only`) Surface
+
+1. **Suggest-mode UI & concurrent dispatch race guard:** `tryDispatch` is atomic in Lean; in Go, the blocking `ask_question` dialog in `suggest` mode and `acquireVibecodeModelLease` run without holding `c.mu`, so `executeVibecodeDispatch` re-verifies `activeWorkflow == ""`, `!vibecodeStartingWorkflow`, `mode`, and caps under `c.mu` and sets `vibecodeStartingWorkflow = true` atomically before starting the workflow.
+2. **Model-switch fallback:** `sess.SetModel` is fallible; the `ModelLease` is stored **only** if `SetModel` succeeds. If it fails, a warning is surfaced and the current session model is kept with `workflowLease = nil`.
+3. **Excluded (`tdd-only`) surface:** `/settings` Tab `8: Vibecode` UI rendering, keyboard navigation, choice cycling, `/goal` `[VIBECODE AUTO-DECIDE]` blocker nudge heuristics, and prompt-instruction wording are verified via Go unit tests rather than Lean proofs.

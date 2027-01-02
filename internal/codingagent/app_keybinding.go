@@ -24,6 +24,11 @@ const (
 	AppSessionNew               AppKeybinding = "app.session.new"
 	AppSessionTree              AppKeybinding = "app.session.tree"
 	AppJobsHub                  AppKeybinding = "app.jobs.hub"
+	AppActivityToggle           AppKeybinding = "app.activity.toggle"
+	AppDeckChat                 AppKeybinding = "app.deck.chat"
+	AppDeckJobs                 AppKeybinding = "app.deck.jobs"
+	AppDeckModels               AppKeybinding = "app.deck.models"
+	AppDeckSettings             AppKeybinding = "app.deck.settings"
 	AppJobsUp                   AppKeybinding = "app.jobs.up"
 	AppJobsDown                 AppKeybinding = "app.jobs.down"
 	AppJobsStop                 AppKeybinding = "app.jobs.stop"
@@ -76,6 +81,11 @@ var appKeybindingIDs = []AppKeybinding{
 	AppSessionNew,
 	AppSessionTree,
 	AppJobsHub,
+	AppActivityToggle,
+	AppDeckChat,
+	AppDeckJobs,
+	AppDeckModels,
+	AppDeckSettings,
 	AppJobsUp,
 	AppJobsDown,
 	AppJobsStop,

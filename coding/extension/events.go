@@ -257,12 +257,23 @@ type ContextEventResult struct {
 
 // BeforeProviderRequestEvent: upstream types.ts BeforeProviderRequestEvent.
 type BeforeProviderRequestEvent struct {
-	Type    string `json:"type"`
-	Payload any    `json:"payload"`
+	Type     string `json:"type"`
+	Payload  any    `json:"payload"`
+	Provider string `json:"provider,omitempty"`
+	API      string `json:"api,omitempty"`
+	Model    string `json:"model,omitempty"`
+	CWD      string `json:"cwd,omitempty"`
 }
 
 // BeforeProviderRequestEventResult: upstream type alias for `unknown`.
 type BeforeProviderRequestEventResult = any
+
+// BeforeProviderRequestResult is an explicit veto result that a
+// before_provider_request handler may return to short-circuit outbound dispatch.
+type BeforeProviderRequestResult struct {
+	Block  bool   `json:"block,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
 
 // ProviderStreamEvent: upstream types.ts ProviderStreamEvent. Fired for a parsed
 // provider stream event before it is normalized. Data is adapter-owned and
@@ -305,8 +316,66 @@ type ProviderHeaders = map[string]*string
 // BeforeProviderHeadersEvent: upstream types.ts BeforeProviderHeadersEvent.
 // Handlers mutate Headers in place before the request is sent.
 type BeforeProviderHeadersEvent struct {
-	Type    string          `json:"type"`
-	Headers ProviderHeaders `json:"headers"`
+	Type     string          `json:"type"`
+	Headers  ProviderHeaders `json:"headers"`
+	Provider string          `json:"provider,omitempty"`
+	API      string          `json:"api,omitempty"`
+	Model    string          `json:"model,omitempty"`
+	CWD      string          `json:"cwd,omitempty"`
+}
+
+// BeforeProviderHeadersResult is an explicit veto result that a
+// before_provider_headers handler may return to short-circuit outbound dispatch.
+type BeforeProviderHeadersResult struct {
+	Block  bool   `json:"block,omitempty"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// ProviderHookMeta carries provider, API, model, and workspace CWD metadata
+// attached to a before_provider_request or before_provider_headers dispatch context.
+type ProviderHookMeta struct {
+	Provider string
+	API      string
+	Model    string
+	CWD      string
+}
+
+type providerHookMetaKey struct{}
+
+// WithProviderHookMeta attaches provider/model/CWD metadata for
+// before_provider_request and before_provider_headers dispatches.
+func WithProviderHookMeta(ctx context.Context, meta ProviderHookMeta) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, providerHookMetaKey{}, meta)
+}
+
+// ProviderHookMetaFromContext returns ProviderHookMeta attached via
+// WithProviderHookMeta.
+func ProviderHookMetaFromContext(ctx context.Context) (ProviderHookMeta, bool) {
+	if ctx == nil {
+		return ProviderHookMeta{}, false
+	}
+	meta, ok := ctx.Value(providerHookMetaKey{}).(ProviderHookMeta)
+	return meta, ok
+}
+
+// ProviderRequestBlockedError is returned when a before_provider_request or
+// before_provider_headers handler explicitly vetoes an outbound provider request.
+type ProviderRequestBlockedError struct {
+	Event  string
+	Reason string
+}
+
+func (e *ProviderRequestBlockedError) Error() string {
+	if e == nil {
+		return "provider request blocked"
+	}
+	if e.Reason != "" {
+		return "provider request blocked (" + e.Event + "): " + e.Reason
+	}
+	return "provider request blocked (" + e.Event + ")"
 }
 
 // BeforeAgentStartMessageType names what started a run: the discriminator of upstream types.ts:932-957's BeforeAgentStartEvent union,

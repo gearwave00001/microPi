@@ -34,6 +34,12 @@ lean_lib «Snapshots» where
   srcDir := "."
   globs := #[.one `Snapshots]
 
+/-- Vibecode autonomous workflow orchestration model and invariants. -/
+@[default_target]
+lean_lib «Vibecode» where
+  srcDir := "."
+  globs := #[.one `Vibecode]
+
 /-- Spec coverage registry consumed by the `spec-manifest` generator. -/
 lean_lib «Spec» where
   srcDir := "."

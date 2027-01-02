@@ -106,7 +106,8 @@ jobs:
           ext=""
           [ "$GOOS" = windows ] && ext=.exe
           mkdir -p dist
-          go build -trimpath -buildvcs=false \
+          go build -tags "pig_strip_extension_sdk_rust,pig_strip_extension_sdk_python,pig_strip_extension_sdk_lisp,pig_strip_docs,pig_strip_piglet_builder" \
+            -trimpath -buildvcs=false \
             -ldflags "-s -w -X github.com/MichaelKinsy/PiG/coding/cli.Build=${GITHUB_SHA}" \
             -o "dist/upi-$GOOS-$GOARCH$ext" ./cmd/upi
       - name: Run it

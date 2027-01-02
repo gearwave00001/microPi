@@ -644,3 +644,56 @@ func TestInspectImageSidecallThinkingAndMaxTokens(t *testing.T) {
 		}
 	})
 }
+
+// µPi: guards that concurrent steering messages (e.g. background-job reports) during tool turns
+// never cause passive token-meter messages to build a steering backlog or wake up the model after
+// a final stop=stop turn.
+func TestSessionMeterDoesNotBacklogOrWakeFinishedTurn(t *testing.T) {
+	var injected int
+	var h *recoveryHarness
+	steerInjectingTool := meterSteerTool{
+		name: "noop",
+		onRun: func() {
+			injected++
+			if injected <= 3 {
+				h.session.Agent().Steer(newMeterCustomMessage("background-job", "subagent finished", false))
+			}
+		},
+	}
+	h = newRecoveryHarness(t, harnessOptions{
+		tools: []agent.AgentTool{steerInjectingTool},
+	},
+		meterToolCall("c1", "noop", 100, 20, 0, 0),
+		meterToolCall("c2", "noop", 100, 20, 0, 0),
+		meterToolCall("c3", "noop", 100, 20, 0, 0),
+		meterReply("all done", 100, 20),
+		meterReply("unexpected extra wake-up", 100, 20),
+	)
+
+	promptHarness(t, h, "run 3 tools with concurrent background steers then finish")
+
+	if got := h.provider.callCount(); got != 4 {
+		t.Fatalf("model calls = %d, want 4 (passive token-meter must not wake finished stop=stop turn)", got)
+	}
+	if last := lastAssistant(h); last == nil || last.StopReason != ai.StopReasonStop {
+		t.Fatalf("last assistant = %+v, want StopReasonStop", last)
+	}
+}
+
+type meterSteerTool struct {
+	name  string
+	onRun func()
+}
+
+func (m meterSteerTool) Name() string  { return m.name }
+func (m meterSteerTool) Label() string { return m.name }
+func (m meterSteerTool) Schema() ai.ToolSchema {
+	return ai.ToolSchema{Name: m.name, Description: "noop", Parameters: map[string]any{"type": "object"}}
+}
+func (m meterSteerTool) ExecutionMode() agent.ToolExecutionMode { return agent.ToolModeSequential }
+func (m meterSteerTool) Execute(_ context.Context, _ string, _ json.RawMessage, _ agent.ToolUpdateCallback) (agent.AgentToolResult, error) {
+	if m.onRun != nil {
+		m.onRun()
+	}
+	return agent.AgentToolResult{Content: []ai.ToolResultMessageContent{ai.TextContent{Text: "ok"}}}, nil
+}

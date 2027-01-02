@@ -97,6 +97,9 @@ func isCachedPrefixFallbackError(errMsg string) bool {
 		return false
 	}
 	lower := strings.ToLower(errMsg)
+	if strings.HasPrefix(lower, "provider request blocked") || strings.Contains(lower, "provider request blocked (") {
+		return false
+	}
 	for _, fatal := range []string{"quota", "rate limit", "rate_limit", "429", "401", "403", "unauthorized", "forbidden", "connection refused", "no such host", "timed out", "timeout"} {
 		if strings.Contains(lower, fatal) {
 			return false
@@ -137,6 +140,10 @@ func CompactOnCachedPrefix(ctx context.Context, prep CompactionPreparation, requ
 	response, err := ai.RetryAssistantCall(ctx, func() (ai.AssistantMessage, error) {
 		stream, err := streamSummary(ctx, request.StreamFn, request.Model, transcript, options)
 		if err != nil {
+			lowerErr := strings.ToLower(err.Error())
+			if strings.HasPrefix(lowerErr, "provider request blocked") || strings.Contains(lowerErr, "provider request blocked (") {
+				return ai.AssistantMessage{}, err
+			}
 			stopReason := ai.StopReasonError
 			if ctx.Err() != nil {
 				stopReason = ai.StopReasonAborted
@@ -154,6 +161,8 @@ func CompactOnCachedPrefix(ctx context.Context, prep CompactionPreparation, requ
 	}
 	reasoning := options.Thinking != ""
 	switch {
+	case response.StopReason == ai.StopReasonError && (strings.HasPrefix(strings.ToLower(response.ErrorMessage), "provider request blocked") || strings.Contains(strings.ToLower(response.ErrorMessage), "provider request blocked (")):
+		return nil, errors.New("Summarization failed: " + response.ErrorMessage)
 	case response.StopReason == ai.StopReasonError && !ai.IsContextOverflow(response, 0) && !isCachedPrefixFallbackError(response.ErrorMessage):
 		detail := response.ErrorMessage
 		if detail == "" {

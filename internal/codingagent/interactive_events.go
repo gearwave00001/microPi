@@ -324,6 +324,15 @@ func (m *InteractiveMode) applyAgentEvent(ev agent.AgentEvent) {
 		m.handleEntryAppended(e.Entry)
 
 	case agent.AgentStartEvent:
+		// µPi: sync UI busy state for runs started outside startTurn (e.g. extension SendUserMessage on plan approval)
+		// so Esc abort and working status stay responsive during extension-initiated runs.
+		m.isIdle = false
+		if m.workStart.IsZero() {
+			m.workStart = time.Now()
+		}
+		if m.statusLine != nil {
+			m.statusLine.SetWorking(m.workingVisible)
+		}
 		m.toolMu.Lock()
 		clear(m.toolByID)
 		clear(m.toolStarts)
@@ -384,6 +393,17 @@ func (m *InteractiveMode) applyAgentEvent(ev agent.AgentEvent) {
 		// The bash execution callback renders the command's output.
 
 	case agent.AgentSettledEvent:
+		// µPi: restore UI idle state when an extension-initiated run (started outside startTurn) settles.
+		if !m.turnActive.Load() {
+			m.isIdle = true
+			m.idleCollectArmed.Store(true)
+			m.workStart = time.Time{}
+			if m.statusLine != nil {
+				m.statusLine.SetWorking(false)
+			}
+			m.stopWorkingLoader()
+			m.rebuildPendingMessages()
+		}
 		// Move user bash output shown while the agent works into the chat when the run settles.
 		m.flushPendingBashBlocks()
 		m.checkShutdownRequested()

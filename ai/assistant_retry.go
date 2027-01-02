@@ -242,6 +242,14 @@ func RetryAssistantCall(ctx context.Context, produce func() (AssistantMessage, e
 			return response, nil
 		}
 		var delayMs int
+		if isProviderRequestBlockedMessage(response.ErrorMessage) {
+			if lastRetryAttempt > 0 {
+				if err := callFinished(callbacks, false, lastRetryAttempt, response.ErrorMessage); err != nil {
+					return AssistantMessage{}, err
+				}
+			}
+			return response, nil
+		}
 		// pig additive (D654): a decider replaces isRetryableAssistantError and retryDelayMs (retry.ts:238, :149).
 		if policy != nil && policy.Decide != nil {
 			decision := policy.Decide(attempt+1, maxAttempts, response)
@@ -329,8 +337,19 @@ func sleepContext(ctx context.Context, delay time.Duration) error {
 // like a transient provider or transport error. It does not implement retry
 // policy; callers handle context overflow first.
 // The socket error codes of the pattern are Node's text; a Go transport error (a syscall.Errno in a *net.OpError) reaches this text form through nodeNetErrorMessage, nodeConnectionFailure and WithCauseDetail, which name it with the same code, so there is no typed match here.
+func isProviderRequestBlockedMessage(errMsg string) bool {
+	if errMsg == "" {
+		return false
+	}
+	lowerErr := strings.ToLower(errMsg)
+	return strings.HasPrefix(lowerErr, "provider request blocked") || strings.Contains(lowerErr, "provider request blocked (")
+}
+
 func IsRetryableAssistantError(message AssistantMessage) bool {
 	if message.StopReason != StopReasonError || message.ErrorMessage == "" {
+		return false
+	}
+	if isProviderRequestBlockedMessage(message.ErrorMessage) {
 		return false
 	}
 	if nonRetryableProviderLimitErrorPattern.MatchString(message.ErrorMessage) {

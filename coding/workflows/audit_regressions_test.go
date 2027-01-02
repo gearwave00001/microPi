@@ -1,31 +1,23 @@
 package workflows
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"image"
-	"image/color"
-	"image/gif"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding"
-	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/coding/extension/extensiontest"
 	"github.com/MichaelKinsy/PiG/coding/subagents"
 	"github.com/MichaelKinsy/PiG/internal/codingagent/jobs"
-	"github.com/MichaelKinsy/PiG/tui"
-	"github.com/MichaelKinsy/PiG/tui/widthx"
 )
 
 // µPi: C4 regression — goal_complete must never panic on nil ctrl.goal or overwrite a newly
@@ -562,55 +554,8 @@ func TestGoalAndGateAuditRegressions(t *testing.T) {
 	}
 }
 
-// µPi: H14 + Medium regressions for pig widget concurrency, nyan GIF caps/origin/speed-streak,
-// deep critic exemptions, plan migrate guard, fail-closed bash_chain read-only check, and monotonic board note IDs.
+// µPi: Medium regressions for fail-closed bash_chain read-only check and monotonic board note IDs.
 func TestWidgetDeepPlanBashChainAndBoardAuditRegressions(t *testing.T) {
-	// H14: nyanGIFMaxFrames == 16, pixel-bomb rejected, non-zero Bounds().Min with zero Config size, speed streak guard.
-	if nyanGIFMaxFrames != 16 {
-		t.Fatalf("nyanGIFMaxFrames = %d, want 16", nyanGIFMaxFrames)
-	}
-	pal := color.Palette{color.RGBA{0, 0, 0, 0}, color.RGBA{255, 0, 0, 255}}
-	hugeImg := image.NewPaletted(image.Rect(0, 0, 1025, 1025), pal)
-	var hugeBuf bytes.Buffer
-	_ = gif.EncodeAll(&hugeBuf, &gif.GIF{Image: []*image.Paletted{hugeImg}, Delay: []int{5}})
-	if _, err := decodeNyanGIFFrames(hugeBuf.Bytes(), nyanGIFMaxFrames); err == nil {
-		t.Fatal("expected decodeNyanGIFFrames to reject pixel-bomb GIF")
-	}
-	// Header-only pixel-bomb GIF (truncated pixel stream) is rejected via gif.DecodeConfig before DecodeAll.
-	headerBomb := []byte{
-		'G', 'I', 'F', '8', '9', 'a',
-		0xFF, 0xFF, // width = 65535
-		0xFF, 0xFF, // height = 65535
-		0x00, 0x00, 0x00,
-	}
-	if _, err := decodeNyanGIFFrames(headerBomb, nyanGIFMaxFrames); err == nil || !strings.Contains(err.Error(), "exceed max pixels") {
-		t.Fatalf("expected DecodeConfig pixel-bomb rejection, got err=%v", err)
-	}
-	row := widthx.StripTerminalSequences(renderNyanStarRow(0, 40, 14, 0, 0, 140))
-	if strings.HasPrefix(row, "-") {
-		t.Fatalf("speed streak must not appear at x == startCol: %q", row)
-	}
-
-	// H14: concurrent startPigWidget/stopPigWidget race-free.
-	t.Setenv("MICROPI_PIG", "")
-	t.Setenv(nyanGIFEnvVar, "off")
-	tui.SetCapabilities(tui.TerminalCapabilities{Images: ""})
-	defer tui.ResetCapabilitiesCache()
-	ui := &nyanGIFStubUI{UIContext: extension.NoopUIContext}
-	pigCtrl := &Controller{}
-	var wg sync.WaitGroup
-	for i := 0; i < 6; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			pigCtrl.startPigWidget(nyanTestCtxWithUI(ui))
-			time.Sleep(5 * time.Millisecond)
-			pigCtrl.stopPigWidget()
-		}()
-	}
-	wg.Wait()
-	pigCtrl.Dispose()
-
 	// Medium: bash_chain read-only guard fails closed on missing/malformed/duplicate/empty/case-variant keys.
 	for _, input := range []map[string]any{
 		{},
@@ -951,104 +896,4 @@ func TestRound1AuditRegressions(t *testing.T) {
 	}
 }
 
-// µPi: Round-2 audit regression — zero Logical Screen Descriptor GIFs must pre-validate the
-// first image descriptor dimensions (skipping optional GCT and extension blocks) before calling
-// gif.DecodeAll so oversized frames are rejected before allocation.
-func TestNyanGIFZeroLSDFirstImageDescriptorValidation(t *testing.T) {
-	// GIF89a header + zero LSD (0x0) with 2-entry GCT (packed=0x80 -> 6 bytes) +
-	// Graphic Control Extension (0x21 0xf9 0x04 ... 0x00) +
-	// truncated Image Descriptor (0x2c) with width=65535, height=65535.
-	zeroLSDBomb := []byte{
-		'G', 'I', 'F', '8', '9', 'a',
-		0x00, 0x00, // LSD width = 0
-		0x00, 0x00, // LSD height = 0
-		0x80, 0x00, 0x00, // packed: GCT flag set, size=0 -> 3 << 1 = 6 bytes
-		0x00, 0x00, 0x00, 0xff, 0xff, 0xff, // 6-byte GCT
-		0x21, 0xf9, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, // GCE extension block
-		0x2c,       // image separator
-		0x00, 0x00, // left = 0
-		0x00, 0x00, // top = 0
-		0xff, 0xff, // width = 65535
-		0xff, 0xff, // height = 65535
-		0x00, // packed
-	}
-	if _, err := decodeNyanGIFFrames(zeroLSDBomb, nyanGIFMaxFrames); err == nil || !strings.Contains(err.Error(), "exceed max pixels") {
-		t.Fatalf("expected zero-LSD pixel-bomb rejection, got err=%v", err)
-	}
 
-	// Zero-LSD GIF with zero-width first image descriptor is rejected before DecodeAll.
-	zeroFrameDim := []byte{
-		'G', 'I', 'F', '8', '9', 'a',
-		0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00,
-		0x2c,
-		0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, // width = 0
-		0x0a, 0x00, // height = 10
-		0x00,
-	}
-	if _, err := decodeNyanGIFFrames(zeroFrameDim, nyanGIFMaxFrames); err == nil || !strings.Contains(err.Error(), "invalid dimensions") {
-		t.Fatalf("expected zero-LSD zero-dimension frame rejection, got err=%v", err)
-	}
-
-	// Valid small 2x2 zero-LSD GIF passes dimension pre-validation and reaches gif.DecodeAll
-	// (Go's stdlib rejects non-zero frames exceeding the 0x0 logical screen).
-	pal := color.Palette{color.RGBA{0, 0, 0, 0}, color.RGBA{255, 0, 0, 255}}
-	small := image.NewPaletted(image.Rect(0, 0, 2, 2), pal)
-	var validBuf bytes.Buffer
-	if err := gif.EncodeAll(&validBuf, &gif.GIF{Image: []*image.Paletted{small}, Delay: []int{5}}); err != nil {
-		t.Fatal(err)
-	}
-	raw := validBuf.Bytes()
-	if frames, err := decodeNyanGIFFrames(raw, nyanGIFMaxFrames); err != nil || len(frames) != 1 || frames[0].widthPx != 2 || frames[0].heightPx != 2 {
-		t.Fatalf("expected valid 2x2 GIF to decode, got frames=%d err=%v", len(frames), err)
-	}
-	raw[6], raw[7], raw[8], raw[9] = 0, 0, 0, 0 // zero out LSD width/height
-	if _, err := decodeNyanGIFFrames(raw, nyanGIFMaxFrames); err == nil || strings.Contains(err.Error(), "exceed max pixels") || strings.Contains(err.Error(), "invalid dimensions") {
-		t.Fatalf("expected valid 2x2 zero-LSD GIF to pass dimension pre-validation into gif.DecodeAll, got err=%v", err)
-	}
-
-	// Multi-frame zero-LSD GIF: tiny 2x2 frame 0 (with 6-byte LCT + LZW min code size +
-	// sub-block + terminator) followed by GCE and oversized 65535x65535 frame 1.
-	multiFrameBomb := []byte{
-		'G', 'I', 'F', '8', '9', 'a',
-		0x00, 0x00, 0x00, 0x00, // zero LSD
-		0x00, 0x00, 0x00, // no GCT
-		// Frame 0: 2x2 with 2-entry LCT
-		0x2c,
-		0x00, 0x00, 0x00, 0x00,
-		0x02, 0x00, // width = 2
-		0x02, 0x00, // height = 2
-		0x80,                               // packed: LCT flag set, size=0 -> 3 << 1 = 6 bytes
-		0x00, 0x00, 0x00, 0xff, 0xff, 0xff, // 6-byte LCT
-		0x02,             // LZW minimum code size
-		0x02, 0x4c, 0x01, // 2-byte LZW sub-block
-		0x00, // sub-block terminator
-		// Graphic Control Extension between frames
-		0x21, 0xf9, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00,
-		// Frame 1: 65535x65535
-		0x2c,
-		0x00, 0x00, 0x00, 0x00,
-		0xff, 0xff, // width = 65535
-		0xff, 0xff, // height = 65535
-		0x00, // packed
-		0x3b, // trailer
-	}
-	if _, err := decodeNyanGIFFrames(multiFrameBomb, nyanGIFMaxFrames); err == nil || !strings.Contains(err.Error(), "exceed max pixels") {
-		t.Fatalf("expected multi-frame zero-LSD pixel-bomb rejection, got err=%v", err)
-	}
-
-	// Multi-frame zero-LSD GIF with tiny frame 0 and zero-width frame 1.
-	multiFrameZero := []byte{
-		'G', 'I', 'F', '8', '9', 'a',
-		0x00, 0x00, 0x00, 0x00,
-		0x00, 0x00, 0x00,
-		0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00,
-		0x02, 0x01, 0x00, 0x00,
-		0x2c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0a, 0x00, 0x00,
-		0x3b,
-	}
-	if _, err := decodeNyanGIFFrames(multiFrameZero, nyanGIFMaxFrames); err == nil || !strings.Contains(err.Error(), "invalid dimensions") {
-		t.Fatalf("expected multi-frame zero-LSD invalid dimensions rejection, got err=%v", err)
-	}
-}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -539,5 +540,62 @@ func TestUIPrompt_NonAskQuestionsUIDoesNotSatisfyAskQuestionsUIContext(t *testin
 	}
 	if _, ok := runnerUI(t, r).(extension.AskQuestionsUIContext); ok {
 		t.Fatal("NoopUIContext unexpectedly satisfied AskQuestionsUIContext")
+	}
+}
+
+type branchDiscussPromptUI struct {
+	*askQuestionsPromptUI
+	branchFn func(ctx context.Context, req extension.BranchDiscussRequest) (extension.BranchDiscussResponse, error)
+}
+
+func (u *branchDiscussPromptUI) BranchDiscuss(ctx context.Context, req extension.BranchDiscussRequest) (extension.BranchDiscussResponse, error) {
+	return u.branchFn(ctx, req)
+}
+
+// µPi: guards that Runner.SetUIContext preserves both AskQuestionsUIContext and
+// BranchDiscussUIContext and reports ui_prompt_start/end for BranchDiscuss.
+func TestUIPrompt_BranchDiscussPreservedAlongsideAskQuestions(t *testing.T) {
+	rec := newPromptRecorder()
+	r := inproc.NewRunner([]extension.Extension{promptExtension("a", rec)}, ".")
+	var gotReq extension.BranchDiscussRequest
+	ui := &branchDiscussPromptUI{
+		askQuestionsPromptUI: &askQuestionsPromptUI{
+			promptUI: newPromptUI(),
+			askFn: func(_ context.Context, _ extension.AskQuestionsRequest) (extension.AskQuestionsResponse, error) {
+				return extension.AskQuestionsResponse{}, nil
+			},
+		},
+		branchFn: func(_ context.Context, req extension.BranchDiscussRequest) (extension.BranchDiscussResponse, error) {
+			gotReq = req
+			return extension.BranchDiscussResponse{Turns: 2, Summary: "Agreed: return 403 for built-in drafts."}, nil
+		},
+	}
+	r.SetUIContext(ui, extension.ModeTUI)
+	wrapped := runnerUI(t, r)
+	if _, ok := wrapped.(extension.AskQuestionsUIContext); !ok {
+		t.Fatalf("wrapped UI (%T) lost AskQuestionsUIContext", wrapped)
+	}
+	branch, ok := wrapped.(extension.BranchDiscussUIContext)
+	if !ok {
+		t.Fatalf("wrapped UI (%T) does not implement BranchDiscussUIContext", wrapped)
+	}
+
+	resp, err := branch.BranchDiscuss(context.Background(), extension.BranchDiscussRequest{
+		Title: "Discuss Built-In Immutability",
+		Topic: "Should built-in drafts return 403?",
+	})
+	if err != nil {
+		t.Fatalf("BranchDiscuss error = %v", err)
+	}
+	if gotReq.Topic != "Should built-in drafts return 403?" || resp.Turns != 2 || !strings.Contains(resp.Summary, "403") {
+		t.Fatalf("unexpected forwarding/response: req=%+v resp=%+v", gotReq, resp)
+	}
+	events := rec.wait(t, 2)
+	want := []string{
+		"a:ui_prompt_start:ui_prompt:editor:Discuss Built-In Immutability",
+		"a:ui_prompt_end:ui_prompt:editor:Discuss Built-In Immutability",
+	}
+	if !slices.Equal(events, want) {
+		t.Fatalf("events = %v, want %v", events, want)
 	}
 }

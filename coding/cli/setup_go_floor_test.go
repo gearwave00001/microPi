@@ -33,7 +33,7 @@ func TestSetupStatusFlagsAPathGoBelowTheSDKFloor(t *testing.T) {
 		t.Fatalf("exit %d: %s", code, stderr.String())
 	}
 	out := stdout.String()
-	for _, want := range []string{"go1.22.2", "Go 1.26", "pig setup go"} {
+	for _, want := range []string{"go1.22.2", "Go 1.26", "upi setup go"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("status output lacks %q:\n%s", want, out)
 		}

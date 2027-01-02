@@ -49,6 +49,9 @@ type CreateAgentSessionFromServicesOptions struct {
 	// µPi: SkipDocsearchWarm disables eager background docsearch indexing at session start
 	// (e.g. for ephemeral child subagent git worktrees).
 	SkipDocsearchWarm bool
+	// µPi: ProviderGuard delegates before_provider_request / before_provider_headers checks
+	// to a parent/root session when this session runs with NoExtensions: true.
+	ProviderGuard *ProviderGuard
 }
 
 // CreateAgentSessionResult mirrors sdk.ts CreateAgentSessionResult.
@@ -154,6 +157,7 @@ func createAgentSessionOver(options CreateAgentSessionFromServicesOptions, resou
 		Remote:                 options.Remote,
 		SharedRemote:           options.SharedRemote,
 		SkipDocsearchWarm:      options.SkipDocsearchWarm,
+		ProviderGuard:          options.ProviderGuard,
 	})
 	if err != nil {
 		return CreateAgentSessionResult{}, err

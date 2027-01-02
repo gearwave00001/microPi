@@ -18,7 +18,8 @@ func TestMissingToolchainErrorNamesTheRequirementAndTheRemedy(t *testing.T) {
 		lang string
 		want []string
 	}{
-		{"go", []string{"go", "https://go.dev/dl/", "prebuilt cells"}},
+		// µPi: verify the missing-Go error points to `upi setup go`.
+		{"go", []string{"go", "upi setup go", "https://go.dev/dl/", "prebuilt cells"}},
 		{"rust", []string{"cargo", "https://rustup.rs", "prebuilt cells"}},
 	} {
 		t.Run(tc.lang, func(t *testing.T) {

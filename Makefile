@@ -33,7 +33,8 @@ ifneq ($(filter -mod=mod,$(GOFLAGS)),)
 export GOFLAGS := $(strip $(filter-out -mod=mod,$(GOFLAGS)))
 endif
 
-PIG_BIN ?= $(HOME)/.local/bin/pig
+PIG_BIN ?= $(HOME)/.local/bin/upi
+UPI_BUILD_TAGS ?= pig_strip_extension_sdk_rust,pig_strip_extension_sdk_python,pig_strip_extension_sdk_lisp,pig_strip_docs,pig_strip_piglet_builder
 # Gate-only pig binary. It is built through go.work to exercise the developing SDK, then runs with GOWORK=off so the extensions it validates build as standalone modules. module-publication separately verifies the published dependency pins.
 CHECK_PIG_BIN := $(CURDIR)/tmp/check-bin/pig
 
@@ -95,7 +96,7 @@ pig: node-runtime ## Build bin/pig from this checkout, with symbols for profilin
 
 upi: node-runtime ## Build static bin/upi from this checkout
 	@mkdir -p bin
-	CGO_ENABLED=0 GOEXPERIMENT=jsonv2 GOAMD64=$${GOAMD64:-v3} "$$(go env GOROOT)/bin/go" build -buildvcs=false -trimpath -ldflags "-s -w -X github.com/MichaelKinsy/PiG/coding/cli.Build=$$(git rev-parse --short HEAD 2>/dev/null || echo dev)" -o bin/upi ./cmd/upi
+	CGO_ENABLED=0 GOEXPERIMENT=jsonv2 GOAMD64=$${GOAMD64:-v3} "$$(go env GOROOT)/bin/go" build -tags "$(UPI_BUILD_TAGS)" -buildvcs=false -trimpath -ldflags "-s -w -X github.com/MichaelKinsy/PiG/coding/cli.Build=$$(git rev-parse --short HEAD 2>/dev/null || echo dev)" -o bin/upi ./cmd/upi
 
 clean: ## Remove bin/ and tmp/ (builds, eval results, profiles, benchmarks)
 	rm -rf bin tmp
@@ -113,9 +114,9 @@ build: node-runtime ## Compile every package (go build ./...)
 
 # install: build pig binary → ~/.local/bin/pig (or PIG_BIN override)
 # with embedded git sha + macOS ad-hoc codesign.
-install: node-runtime ## Install a stripped pig to PIG_BIN (default ~/.local/bin/pig)
+install: node-runtime ## Install a stripped upi to PIG_BIN (default ~/.local/bin/upi)
 	@mkdir -p $(dir $(PIG_BIN))
-	CGO_ENABLED=0 go build -buildvcs=false -trimpath -ldflags "-s -w -X github.com/MichaelKinsy/PiG/coding/cli.Build=$$(git rev-parse --short HEAD 2>/dev/null || echo dev)" -o $(PIG_BIN) ./cmd/pig
+	CGO_ENABLED=0 go build -tags "$(UPI_BUILD_TAGS)" -buildvcs=false -trimpath -ldflags "-s -w -X github.com/MichaelKinsy/PiG/coding/cli.Build=$$(git rev-parse --short HEAD 2>/dev/null || echo dev)" -o $(PIG_BIN) ./cmd/upi
 	@[ "$$(uname -s)" = "Darwin" ] && command -v codesign >/dev/null 2>&1 && codesign --force --sign - $(PIG_BIN) >/dev/null 2>&1 || true
 	@echo "installed: $$($(PIG_BIN) version | sed -n 1p) → $(PIG_BIN)"
 
@@ -843,4 +844,3 @@ durable-contract: durable-contract-setup ## Run the Durable core conformance gat
 
 .PHONY: additive-list alloc-baseline alloc-baseline-changed any-trap bench bench-aggregate bench-arms bench-base bench-compare bench-durable bench-harbor bench-local bench-lock-bump bench-lock-verify bench-longhistory bench-overhead bench-reliability bench-report bench-soak bench-startup bench-test bug-ledger bug-ledger-check bug-ledger-refresh build build-env-daemons changelog-check changelog-fold changelog-unreleased check check-core clean compliance dev docs-bundle docs-drift doctor durable-bar durable-contract durable-contract-setup durable-contract-test durable-contract-trace durable-core-budget durable-core-host-check durable-core-host-deps durable-counts durable-counts-update durable-flat durable-interop-deps evals evals-live evals-mutate evals-publish evals-requests evals-test examples-check fuzz-nightly generate generate-schemas go-fix-clean gui-import-guard help install intl-tables knowledge-graph lint lint-changed lint-rust lint-sdk-py lint-shell module-publication module-size node-runtime node-runtime-drift npm-dist-e2e npm-dist-test perf-check perf-lint perf-ratchet-check perf-scoreboard perf-scoreboard-check perf-scoreboard-measure pgo pig piglet-strip-build piglet-strip-guard piglet-strip-ids piglet-strip-ids-drift piglet-strip-matrix piglet-strip-tests port-lint pre-push profile race-coverage release-check release-notes-draft sdk-bundles sdk-bundles-drift set-version setup slop slop-check spec-check spec-manifest spec-oracle spec-oracle-check standard-check startup-proxies test test-aot-conformance test-changed test-durable-store test-fixtures test-fma-arm64 test-go-modules test-integration test-mcp-conformance test-oracle-sweeps-nightly test-pig-bolt-build test-prereqs test-race test-race-nightly test-sdk-conformance test-sdk-go test-sdk-lisp test-sdk-py test-sdk-py-311 test-sdk-rs test-sdk-ts test-stress test-term-engines test-timing test-warm upi vendor-sdk-ts-declarations vet vet-native vet-platforms windows-zones zone-names
 
-include automation/make/ci.mk

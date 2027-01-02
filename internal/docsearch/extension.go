@@ -366,7 +366,7 @@ func AutoRecall(ctx context.Context, cwd, prompt string) (Recall, bool) {
 	if strings.HasPrefix(prompt, "/") || s.AutoRecallHits <= 0 {
 		return Recall{}, false
 	}
-	r, ready := p.search(ctx, prompt, s.AutoRecallHits*2, s.AutoRecallChars/s.AutoRecallHits, "", 300*time.Millisecond)
+	r, ready := p.search(ctx, prompt, s.AutoRecallHits*2, s.AutoRecallChars/s.AutoRecallHits, "", 80*time.Millisecond)
 	if !ready {
 		return Recall{}, false
 	}

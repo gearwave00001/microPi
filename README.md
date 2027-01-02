@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <b>12–18× faster start</b> · <b>4–7× less CPU per turn</b> · <b>30–50% of Pi's memory</b> · <b>55 live settings in <code>/settings</code></b><br>
+  <b>12–18× faster start</b> · <b>4–7× less CPU per turn</b> · <b>30–50% of Pi's memory</b> · <b>9-tab <code>/settings</code> &amp; OMP-style <code>/model</code></b><br>
   <sub>Harness cost against Pi 1.3.0 on Node, same scripted model. <a href="#screenshots">Screenshots</a> · <a href="#benchmarks">Benchmarks</a> · <a href="https://code000-211.github.io/microPi/"><b>Interactive Demo</b></a> · <a href="#support">Support</a></sub>
 </p>
 
@@ -31,14 +31,14 @@ to install. Explore the architecture and live feature walkthrough on the
 | ⚡ **The program itself** | Node.js, `npm install`, ~280 ms to start | **One static executable** (`upi`), no runtime: **~15 ms** to start, ~3 ms of CPU per turn |
 | 🎨 **Obsidian & Gold TUI** | Plain terminal chrome | **`upi-dark` default theme**, O2 Powerline status bar, active-only **Live Activity Drawer** (`alt+a`) with inter-agent ticker, quick keybar, and `//` full command list |
 | 🖥️ **Fullscreen Hydra Hub** | Basic background job list | **`alt+j` Fullscreen Hub** with multi-pane **Hydra Split-Grid** (`g` toggle), 2D navigation, live color-coded **Message Board**, and scrollable Agent Feed (`f`) |
-| 🐙 **Multi-Agent Workflows** | DIY extensions | Built-in **`/architect`** (Hydra → Grill-Me → Lean Plan), **`/hydra`** (2–8 parallel web-research peers), **`/swarm`** (fan-out/fan-in), **`/teamwork`** (3-tier Sentinel + worktrees), **`/goal`**, **`/plan`**, **`/grill-me`** |
-| 🧠 **Lossless Compaction & Recall** | Stops 14–95 s for every compaction; details lost in summary | **Background prompt-cache summaries** + **On-Demand Chat Recall** (`chat_search` & `chat_read`) over the active branch + verbatim task preservation + **60% smaller** resumed requests |
+| 🐙 **Multi-Agent Workflows** | DIY extensions | Built-in **`/vibe`** (autonomous Vibecode orchestration), **SMAT `/swarm`** (self-managing agent teams + curated board), **`/formal-design`** (Hydra → Z3 SMT → `/btw` branch discussions) + **`/verify`** (RETRACE blind-diff audit), **`/hydra`**, **`/teamwork`**, **`/goal`**, opt-in **`tournament_solve`**, and **`subagents.waitForSlot`** FIFO queueing |
+| 🧠 **Lossless Compaction & Recall** | Stops 14–95 s for every compaction; details lost in summary | **Background prompt-cache summaries** + dedicated **`compaction` model role** + **On-Demand Chat Recall** (`chat_search` & `chat_read`) over the active branch + verbatim task preservation + **60% smaller** resumed requests |
 | 🌐 **Zero-Config Web Search** | Requires external search server or API keys | **`web_search` works out of the box** (DuckDuckGo HTML + Wikipedia fallback; optional SearXNG/Brave/Tavily/Perplexity) + SSRF-hardened **`web_fetch`** with query-focused passage extraction |
-| ⚙️ **OMP-Style `/settings`** | Flat scrolling list | **Fullscreen 7-tab `/settings` menu** (55 live settings, `←/→` tabs, `Enter` value-adjust with live theme preview, `/` cross-category search, `r` reset) |
+| 🎛️ **OMP-Style `/model` & `/settings`** | Flat scrolling lists | Unified **`/model`** panel (2-stage Provider→Model picker, `default`/`vision`/`compaction`/`btw`/tiers, 4 automatic fallbacks, 8 workflow role models, per-model thinking up to `max`) + **9-tab `/settings`** (including **Tab 8: Vibecode** and **Tab 9: Extensions** for 1-click install/toggle from `microPi-Plugins`) |
 | 🛠️ **After an edit** | Finds out at the next build that it broke something | Gets the compiler's **new** errors before its next step, from 10 languages' checkers in the background |
-| ⏳ **Long builds and tests** | `sleep 295; tail build.log`: 97 real sleeps waited 3.2 h | Commands move to **background jobs that wake the agent** when done, plus `wait` tool and timeout-to-background |
+| ⏳ **Long builds and tests** | `sleep 295; tail build.log`: 97 real sleeps waited 3.2 h | Commands move to **background jobs that wake the agent** when done, plus `wait` tool, timeout-to-background, and **Double-Enter** to interrupt & send immediately |
 | ✏️ **Editing & Code Search** | Refuses edits on `cat`/`grep`-seen files (21%); `grep` only | Exact unique edits apply directly, closest-line hints on miss, `sed -i` checked like `edit`, **`project_search`** finds definitions first in **83%** of lookups (**0.03–0.05 ms**) |
-| 📏 **Guardrails & Local LLMs** | No token meter; manual local server config | Opt-in **`--max-tokens`** self-meter, per-run **`--max-context-tokens`** cap, **Radiance** localhost auto-discovery, opt-in persistent **`/memory`**, and **`/remote`** over SSH |
+| 📏 **Guardrails & Local LLMs** | No token meter; manual local server config | **Streaming thinking & text repetition guard**, opt-in **`--max-tokens`** self-meter, **`--max-context-tokens`** cap, **Radiance** localhost auto-discovery, **`/remote`** over SSH, and built-in **[microPi-Plugins](https://github.com/Code000-211/microPi-Plugins)** manager (`memory`, `fastxiv`, `skills/lean-*`) |
 | 🛡️ **Formal Verification** | Tests only | **47/47 Go-Prove-It (`gpi`)** Go→Lean proofs + **Lean 4** state-machine specs (`ChatRecall`, `HarnessInvariants`, `TokenBudget`, `Teamwork`, `Swarm`, `Hub`, 0 `sorryAx`) |
 
 Everything is on by default (except opt-in persistent `/memory` and opt-in `--max-tokens`). Pi's skills, settings,
@@ -57,7 +57,7 @@ sessions and TypeScript extensions work as they are (extensions through a Node.j
   <img src="docs/assets/screenshot-hydra-hub.png" alt="µPi Fullscreen Hub with 4-pane Hydra Split-Grid and Live Message Board" width="100%" />
 </p>
 
-### OMP-Inspired Fullscreen `/settings` Menu (7 Tabs, 55 Live Settings)
+### OMP-Inspired Fullscreen `/settings` Menu (9 Tabs, Live Settings & Extensions Manager)
 <p align="center">
   <img src="docs/assets/screenshot-settings-menu.png" alt="µPi OMP-style Fullscreen Settings Menu" width="100%" />
 </p>
@@ -510,19 +510,20 @@ Built-in `builtin:websearch` works out of the box with **zero configuration** �
 </details>
 
 <details>
-<summary><b>Subagents and Native Workflows</b>: Hydra Split-Grid Hub, /architect, /hydra, /swarm, /teamwork, /goal, /plan, /grill-me</summary>
+<summary><b>Subagents and Native Workflows</b>: Hydra Split-Grid Hub, /formal-design, /verify, /hydra, /swarm, /teamwork, /goal, /plan, /grill-me</summary>
 
 ### Subagents and Native Workflows
 
-µPi ships built-in in-process `builtin:subagents`, `builtin:workflows`, `builtin:chat-recall`, `builtin:websearch`, `builtin:radiance`, `builtin:fastxiv`, `builtin:memory`, and `builtin:ollamacloud` extensions alongside PiG's stock built-ins (`builtin:mcp`, `builtin:codemode`, `builtin:tool-search`). Disable any built-in via `settings.json` (`"extensions": ["-builtin:workflows"]`).
+µPi ships built-in in-process `builtin:subagents`, `builtin:workflows`, `builtin:chat-recall`, `builtin:websearch`, `builtin:radiance`, `builtin:ollamacloud`, and `builtin:snapshots` extensions alongside PiG's stock built-ins (`builtin:mcp`, `builtin:codemode`, `builtin:tool-search`). Disable any built-in via `settings.json` (`"extensions": ["-builtin:workflows"]`). Optional plugins (`memory`, `fastxiv`) live in **[microPi-Plugins](https://github.com/Code000-211/microPi-Plugins)** (`upi install https://github.com/Code000-211/microPi-Plugins`).
 
 - **Fullscreen Hydra Split-Grid Hub (`alt+j` / `/jobs`)**: Spawn specialized child agents (`research`, `architect`, `implementer`, `challenger`, `verifier`, `orchestrator`) or custom roles via `invoke_subagent` and `define_subagent` (default concurrency **8**, configurable in `/settings`). Toggle between the **Hydra Split-Grid** (multi-pane mini-µPi terminals with 2D navigation, pagination, and live color-coded **Message Board**) and classic list view with `g`, open the scrollable Agent Feed with `f`, message any agent with `m`, or stop a subtree with `x`.
+- **`/formal-design [--peers N] <task>`**: Strict read-only formal design mode combining **Hydra** parallel peer-checked discovery → **KAOS / Assume-Guarantee** decomposition (`spec_graph`) → **Z3 SMT proofs** (`smt_check`) → solver-gated clarification (`formal_clarify` + `/btw` branch discussions via `formal_discuss`) → blind natural-language roundtrip sign-off (`formal_roundtrip`) → Lean plan (`plan_update`) + automatic `/verify` after implementation.
+- **`/verify [scope]`**: Standalone isolated roundtrip verification combining shared **RETRACE** blind diff-to-spec reconstruction, formal fixtures, clean-room black-box tests, and an independent `auditor` gate (`AuditLedger`).
 - **`/hydra [2-8] <question> | status | stop`**: Launches a parallel web-research team of 2–8 peers (default `3`, configurable in `/settings`) that investigate angles simultaneously using `web_search` + query-focused `web_fetch`, cross-check findings live via `send_message`, and synthesize a source-cited report.
-- **`/swarm`**: Flat fan-out/fan-in parallel worker pool (default concurrency **8**, bounded retries, optional independent adversarial auditor on `swarm_collect`).
-- **`/teamwork`**: 3-tier orchestration (read-only Sentinel, Orchestrator with shared task board `team_task_*` and `team_merge_worktree`, and parallel workers in isolated git worktrees) with a bounded liveness watchdog.
-- **`/goal`**: Autonomous execution loop with persisted round, duration, token, and cost guardrails (`maxRounds`, `maxDurationMin`, `maxTokens`, `maxCostUSD`). `goal_complete` runs verification commands and an independent read-only `verifier` subagent (fail-closed) before finalizing.
-- **`/architect [--fast] [--peers N] <task>`**: 3-phase strict read-only architecture & planning mode combining **Hydra** parallel read-only discovery → **Grill-Me** structured `ask_question` design interview → persisted **Lean Plan** (`plan_update`) + approval gate (`Execute`, `/goal`, `/teamwork`, `/swarm`, or `Refine`).
-- **`/plan`**: Strict read-only planning mode (blocks `edit`, `write`, mutating `bash`, and write-capable subagents). Persists the plan artifact and prompts for approval (`Execute now`, `/goal`, `/teamwork`, or refine).
+- **`/swarm`**: High-parallelism worker pool with bounded retries, RETRACE blind-diff audit, and independent adversarial `Swarm Auditor` on `swarm_collect`.
+- **`/teamwork`**: 3-tier orchestration (read-only Sentinel, Orchestrator with shared task board `team_task_*` and `team_merge_worktree`, and parallel workers in isolated git worktrees) with a bounded liveness watchdog and RETRACE audit.
+- **`/goal`**: Autonomous execution loop with persisted round, duration, token, and cost guardrails (`maxRounds`, `maxDurationMin`, `maxTokens`, `maxCostUSD`). `goal_complete` runs verification commands and an independent read-only `verifier` subagent with RETRACE blind-diff audit before finalizing.
+- **`/plan`**: Strict read-only planning mode (blocks `edit`, `write`, mutating `bash`, and write-capable subagents). Persists the plan artifact and prompts for approval (`Execute now`, `/goal`, `/teamwork`, `/swarm`, or refine).
 - **`/grill-me`**: Structured design interview using `ask_question` (multi-choice, multi-select, recommended option, write-in `Other`, `Skip`).
 
 </details>
@@ -552,11 +553,17 @@ Critical bounds, arithmetic, and state-machine invariants in µPi are machine-ch
 </details>
 
 <details>
-<summary><b>Persistent Memory (opt-in)</b>: human-curated project and system-wide facts</summary>
+<summary><b>Official Plugins (microPi-Plugins)</b>: Built-in Extensions tab for /memory, FastXiV &amp; Lean skills</summary>
 
-### Persistent Memory (opt-in)
+### Official Plugins (`microPi-Plugins`)
 
-Off by default (0 token overhead until enabled via `upi memory enable`, `/memory enable`, `MICROPI_MEMORY=on`, or `microPi-Desktop`). Stores strictly persistent `fact`, `decision`, `lesson`, and `dead_end` entries separated into `project` and `system` scopes in a local SQLite + FTS5 store (`~/.micropi/state/memory/memory.db`). The model can only recall verified entries, propose candidates non-blockingly (`memory_propose`), or flag stale entries (`memory_flag_stale`); approval, rejection (with tombstones), periodic re-review, and deletion remain human-only via `upi memory`, `/memory`, or the Desktop Memory tab. See the full [Persistent Memory Guide](docs/memory.md).
+Optional Go-SDK extensions (`memory` for persistent SQLite FTS5 cross-session memory, `fastxiv` for local arXiv paper harvesting &amp; BM25/PageRank search) and the `skills/lean-*` pack are maintained in **[microPi-Plugins](https://github.com/Code000-211/microPi-Plugins)**.
+
+Open **`/settings` → Tab 9 (`Extensions`)** directly inside `upi` to download, update, and toggle plugins on/off with one `Enter` press (then run `/reload` to apply live), or install via CLI:
+
+```bash
+upi install https://github.com/Code000-211/microPi-Plugins
+```
 
 </details>
 
@@ -612,13 +619,17 @@ Everything above is on by default (except persistent memory, which is opt-in).
 | `--max-tokens <N>`, `MICROPI_MAX_TOKENS`, `upi.maxTokens` | Opt-in session token budget cap with KV-cache-friendly self-meter (e.g. `4M`, `500k`; `0` = off) |
 | `--max-context-tokens <N>`, `MICROPI_MAX_CONTEXT_TOKENS` | Per-run auto-compaction context cap without modifying `settings.json` (e.g. `64k`, `200k`; `0` disables cap) |
 | `compaction.maxContextTokens`, `compaction.maxContextPercent` | Persistent auto-compaction threshold cap (default `128000`) or percentage of model window (`1–100`, also supported per model under `compaction.modelOverrides`) |
-| `subagents.maxConcurrent`, `subagents.maxDepth`, `subagents.cacheReuse` | Subagent concurrency (default `8`), nesting depth (`3`), and forked KV-cache prefix reuse (`true`) |
+| `modelFallbacks` | Ordered fallback model chain (`["provider/model", ...]`) used automatically after retry exhaustion on `429`/`5xx`/overload/timeout/empty (configured in `/model` Tab 2) |
+| `modelRoles` | Dedicated models for system roles: `vision` (image turns + `inspect_image` + `read`), `compaction` (`/compact`, auto-compaction, `/tree` & `/bug` summaries), and `btw` (`/btw` & `BranchDiscuss`) |
+| `modelThinkingLevels` | Per-model thinking level overrides (`off`..`max`), configurable per role via `t` in `/model` and honored across sessions, `/btw`, compaction, and subagents |
+| `subagents.maxConcurrent`, `subagents.maxDepth`, `subagents.waitForSlot`, `subagents.cacheReuse` | Subagent concurrency (default `8`), nesting depth (`3`), opt-in FIFO slot queueing (`waitForSlot`), and forked KV-cache prefix reuse (`true`) |
+| `subagents.roles.<role>.model` | Per-role workflow model overrides (`research`, `architect`, `implementer`, `challenger`, `verifier`, `auditor`, `orchestrator`, `sentinel`), configurable in `/model` Tab 3 |
+| `upi.pluginRepoUrl` | Git repository URL for `/settings` Tab 9 (`Extensions`) (default `https://github.com/Code000-211/microPi-Plugins.git`) |
 | `workflows.swarm.*`, `workflows.hydra.defaultPeers` | Workflow concurrency (default `8`), retries, and `/hydra` default peers (`3`) |
 | `webSearch.enabled`, `webSearch.searxngUrl`, `MICROPI_WEB_SEARCH` | Toggle zero-config `web_search`/`web_fetch` or point to a self-hosted SearXNG instance |
 | `chatRecall.enabled`, `chatRecall.defaultMaxChars` | Toggle lossless `chat_search`/`chat_read` and default read char budget (`6000`, max `16000`) |
 | `upi.liveActivityExpanded`, `upi.hubDefaultView` | Default state of the Live Activity drawer (`true`) and Fullscreen Hub view (`grid` or `list`) |
 | `radiance.autoDiscover`, `RADIANCE_AUTO_DISCOVER` | Toggle automatic local Radiance inference server discovery on `localhost` (default `true`) |
-| `MICROPI_MEMORY=on\|off` | Override opt-in persistent memory (`~/.micropi/agent/memory.json`; see [docs/memory.md](docs/memory.md)) |
 | `checks.enabled` | Toggle post-edit background compiler/linter checks live (configurable in `/settings`) |
 | `toolResultPruning` | Shortening old tool results: `enabled`, `triggerTokens` (40000), `keepRecent` (8), `minChars` (2000) |
 | `PI_PROJECT_SNAPSHOT=off` | No project listing in the system prompt |

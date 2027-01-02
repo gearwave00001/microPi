@@ -320,6 +320,12 @@
       "package": "snapshots",
       "signature": "isLargeSnapshotFileU64(sizeBytes, maxBytes uint64) bool",
       "expect": "sizeBytes > maxBytes"
+    },
+    {
+      "file": "coding/workflows/vibecode.go",
+      "package": "workflows",
+      "signature": "vibecodeWithinCapU32(count, limit uint32) bool",
+      "expect": "limit == 0 || count < limit"
     }
   ]
 }

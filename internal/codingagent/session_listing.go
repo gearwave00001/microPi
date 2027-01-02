@@ -65,6 +65,10 @@ func listSessionsInDirWithOptions(dir string, options SessionListOptions) ([]Ses
 }
 
 func listSessionsAcrossRootWithOptions(root string, options SessionListOptions) ([]SessionInfo, error) {
+	return listSessionsAcrossRootWithOptionsMode(root, options, false)
+}
+
+func listSessionsAcrossRootWithOptionsMode(root string, options SessionListOptions, skipTexts bool) ([]SessionInfo, error) {
 	if err := options.Context.Err(); err != nil {
 		return nil, err
 	}
@@ -114,7 +118,7 @@ func listSessionsAcrossRootWithOptions(root string, options SessionListOptions) 
 		}
 		return localeCompare(filepath.Base(b), filepath.Base(a))
 	})
-	return summarizeSessionFilesWithOptions(files, options, 100, true)
+	return summarizeSessionFilesWithOptionsMode(files, options, 100, true, skipTexts)
 }
 
 type sessionListResult struct {
@@ -124,6 +128,10 @@ type sessionListResult struct {
 }
 
 func summarizeSessionFilesWithOptions(files []string, options SessionListOptions, publishInterval int, waitForFirst bool) ([]SessionInfo, error) {
+	return summarizeSessionFilesWithOptionsMode(files, options, publishInterval, waitForFirst, false)
+}
+
+func summarizeSessionFilesWithOptionsMode(files []string, options SessionListOptions, publishInterval int, waitForFirst, skipTexts bool) ([]SessionInfo, error) {
 	ctx, cancel := context.WithCancel(options.Context)
 	if err := ctx.Err(); err != nil {
 		cancel()
@@ -151,7 +159,7 @@ func summarizeSessionFilesWithOptions(files []string, options SessionListOptions
 				if index >= len(files) {
 					return
 				}
-				info, err := summarizeSessionFileContext(ctx, files[index])
+				info, err := summarizeSessionFileContextMode(ctx, files[index], skipTexts)
 				results <- sessionListResult{index: index, info: info, valid: err == nil}
 			}
 		})

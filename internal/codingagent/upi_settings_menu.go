@@ -1,12 +1,12 @@
 package codingagent
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
 
 	"github.com/MichaelKinsy/PiG/ai"
-	"github.com/MichaelKinsy/PiG/internal/memory"
 	"github.com/MichaelKinsy/PiG/tui"
 	"github.com/MichaelKinsy/PiG/tui/widthx"
 )
@@ -18,12 +18,13 @@ const (
 	upiSettingBool upiSettingKind = iota
 	upiSettingChoice
 	upiSettingText
+	upiSettingAction
 )
 
 // upiSettingItem describes one setting row in UpiSettingsMenu.
 type upiSettingItem struct {
 	ID           string
-	Category     int // 0..6
+	Category     int // 0..8
 	Label        string
 	JSONKey      string
 	Description  string
@@ -33,7 +34,8 @@ type upiSettingItem struct {
 	Get          func() string
 	Set          func(val string) error
 	Reset        func() error
-	OnPreview    func(val string) // optional live preview (e.g. theme)
+	Action       func() (string, bool, error) // for upiSettingAction: returns statusMsg, rebuildItems, err
+	OnPreview    func(val string)             // optional live preview (e.g. theme)
 }
 
 var upiSettingsCategories = []string{
@@ -44,11 +46,15 @@ var upiSettingsCategories = []string{
 	"Tools & Web",
 	"Input",
 	"Privacy",
+	"Vibecode",
+	"Extensions",
 }
 
 // UpiSettingsMenu is µPi's OMP-inspired fullscreen categorized settings menu.
 // Stock PiG's SettingsSelectorComponent remains untouched for upstream parity tests.
 type UpiSettingsMenu struct {
+	mode          *InteractiveMode
+	sm            *SettingsManager
 	items         []upiSettingItem
 	activeCat     int
 	selected      int
@@ -77,6 +83,8 @@ func NewUpiSettingsMenu(m *InteractiveMode, sm *SettingsManager, rowsFn func() i
 		reqRender = m.requestRender
 	}
 	menu := &UpiSettingsMenu{
+		mode:          m,
+		sm:            sm,
 		rowsFn:        rowsFn,
 		onClose:       onClose,
 		requestRender: reqRender,
@@ -116,6 +124,26 @@ func (u *UpiSettingsMenu) clampSelection(visible int) {
 	if u.selected >= visible {
 		u.selected = visible - 1
 	}
+	if u.scrollOffset < 0 {
+		u.scrollOffset = 0
+	}
+	if u.scrollOffset > u.selected {
+		u.scrollOffset = u.selected
+	}
+}
+
+func (u *UpiSettingsMenu) rebuildKeepingSelection(selectedID string) {
+	u.items = buildUpiSettingsItems(u.mode, u.sm)
+	indices := u.filteredItems()
+	if selectedID != "" {
+		for pos, idx := range indices {
+			if u.items[idx].ID == selectedID {
+				u.selected = pos
+				break
+			}
+		}
+	}
+	u.clampSelection(len(indices))
 }
 
 func (u *UpiSettingsMenu) currentItem(indices []int) *upiSettingItem {
@@ -293,11 +321,14 @@ func (u *UpiSettingsMenu) HandleInput(data string) {
 		u.activeCat = (u.activeCat - 1 + len(upiSettingsCategories)) % len(upiSettingsCategories)
 		u.selected = 0
 		u.scrollOffset = 0
-	case len(data) == 1 && data[0] >= '1' && data[0] <= '7':
-		u.searchQuery = ""
-		u.activeCat = int(data[0] - '1')
-		u.selected = 0
-		u.scrollOffset = 0
+	case len(data) == 1 && data[0] >= '1' && data[0] <= '9':
+		idx := int(data[0] - '1')
+		if idx < len(upiSettingsCategories) {
+			u.searchQuery = ""
+			u.activeCat = idx
+			u.selected = 0
+			u.scrollOffset = 0
+		}
 	case tui.MatchesKeyID(data, "up"), data == "k":
 		if u.selected > 0 {
 			u.selected--
@@ -320,12 +351,28 @@ func (u *UpiSettingsMenu) HandleInput(data string) {
 		u.activateCurrentItem(indices)
 	case data == "r":
 		if it := u.currentItem(indices); it != nil && it.Reset != nil {
+			selectedID := it.ID
+			wasKind := it.Kind
+			beforeVal := ""
+			if it.Get != nil {
+				beforeVal = it.Get()
+			}
 			if err := it.Reset(); err != nil {
 				u.statusMsg = "Reset failed: " + err.Error()
 				u.statusIsError = true
 			} else {
-				u.statusMsg = fmt.Sprintf("Reset %s -> %s", it.JSONKey, it.DefaultValue)
-				u.statusIsError = false
+				if wasKind == upiSettingAction {
+					if beforeVal == "not installed" {
+						u.statusMsg = fmt.Sprintf("%s is not installed", it.Label)
+					} else {
+						u.statusMsg = fmt.Sprintf("Disabled %s — run /reload to apply live", it.Label)
+					}
+					u.statusIsError = false
+					u.rebuildKeepingSelection(selectedID)
+				} else {
+					u.statusMsg = fmt.Sprintf("Reset %s -> %s", it.JSONKey, it.DefaultValue)
+					u.statusIsError = false
+				}
 			}
 		}
 	}
@@ -398,6 +445,21 @@ func (u *UpiSettingsMenu) activateCurrentItem(indices []int) {
 		u.editBuf = cur
 		u.statusMsg = "Editing " + it.JSONKey + " — Enter to save, Esc to cancel"
 		u.statusIsError = false
+	case upiSettingAction:
+		if it.Action == nil {
+			return
+		}
+		msg, rebuild, err := it.Action()
+		if err != nil {
+			u.statusMsg = err.Error()
+			u.statusIsError = true
+		} else {
+			u.statusMsg = msg
+			u.statusIsError = false
+		}
+		if rebuild {
+			u.rebuildKeepingSelection(it.ID)
+		}
 	}
 }
 
@@ -428,15 +490,16 @@ func (u *UpiSettingsMenu) Render(width int) []string {
 		rows = 10
 	}
 
-	accent := "\x1b[38;2;212;169;83m" // brushed µPi gold
-	accentBold := "\x1b[1;38;2;212;169;83m"
-	pillActive := "\x1b[1;38;2;18;18;20;48;2;212;169;83m"
-	dim := "\x1b[38;2;130;132;140m"
-	text := "\x1b[38;2;228;228;232m"
-	valueFg := "\x1b[38;2;126;214;168m"
-	errFg := "\x1b[38;2;235;111;146m"
-	border := "\x1b[38;2;72;74;82m"
-	selBg := "\x1b[48;2;36;36;40m"
+	pal := upiChromePaletteFor(tui.ActiveTheme())
+	accent := pal.accent
+	accentBold := pal.accentBold
+	pillActive := pal.pillActive
+	dim := pal.muted
+	text := pal.text
+	valueFg := pal.success
+	errFg := pal.err
+	border := pal.border
+	selBg := pal.selBg
 	rst := "\x1b[0m"
 
 	innerW := width - 2
@@ -474,11 +537,35 @@ func (u *UpiSettingsMenu) Render(width int) []string {
 		topLine = widthx.TruncateToWidth(topLine, width, "", false) + rst
 	}
 
-	// Category tab bar
-	var tabBuf strings.Builder
-	tabBuf.WriteByte(' ')
+	// Category tab bar (horizontally windowed so activeCat, e.g. 8:Vibecode, stays visible on narrow terminals)
+	tabWidths := make([]int, len(upiSettingsCategories))
+	totalTabW := 1
 	for i, name := range upiSettingsCategories {
-		label := fmt.Sprintf(" %d:%s ", i+1, name)
+		tabWidths[i] = widthx.VisibleWidth(fmt.Sprintf(" %d:%s ", i+1, name)) + 1
+		totalTabW += tabWidths[i]
+	}
+	startCat := 0
+	if totalTabW > innerW && u.searchQuery == "" && u.activeCat > 0 {
+		// Slide startCat right until activeCat fits inside innerW (reserving 2 cols for "‹ ").
+		for startCat < u.activeCat {
+			used := 2 // "‹ "
+			for i := startCat; i <= u.activeCat; i++ {
+				used += tabWidths[i]
+			}
+			if used <= innerW {
+				break
+			}
+			startCat++
+		}
+	}
+	var tabBuf strings.Builder
+	if startCat > 0 {
+		tabBuf.WriteString(dim + "‹" + rst + " ")
+	} else {
+		tabBuf.WriteByte(' ')
+	}
+	for i := startCat; i < len(upiSettingsCategories); i++ {
+		label := fmt.Sprintf(" %d:%s ", i+1, upiSettingsCategories[i])
 		if u.searchQuery == "" && i == u.activeCat {
 			tabBuf.WriteString(pillActive + label + rst + " ")
 		} else {
@@ -630,7 +717,7 @@ func (u *UpiSettingsMenu) Render(width int) []string {
 	return lines
 }
 
-// buildUpiSettingsItems constructs all 7 categories of settings with live getters, setters, and reset handlers.
+// buildUpiSettingsItems constructs all 8 categories of settings with live getters, setters, and reset handlers.
 func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSettingItem {
 	themes := availableSettingsThemes()
 	if len(themes) == 0 {
@@ -687,7 +774,31 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 		}
 	}
 
-	return []upiSettingItem{
+	keybindItem := func(id, label, action, defKey, desc string) upiSettingItem {
+		km := func() *KeybindingsManager {
+			if m != nil && m.keybindings != nil {
+				return m.keybindings
+			}
+			if sm != nil && sm.AgentDir() != "" {
+				return NewKeybindingsManager(sm.AgentDir())
+			}
+			return DefaultKeybindingsManager()
+		}
+		return upiSettingItem{
+			ID:           id,
+			Category:     5,
+			Label:        label,
+			JSONKey:      "keybindings." + action,
+			Description:  desc + " Type a key (e.g. alt+a, ctrl+j, f2, shift+tab), comma-separated keys, 'none' to disable, or 'r' to reset.",
+			DefaultValue: defKey,
+			Kind:         upiSettingText,
+			Get:          func() string { return km().GetActionKeysString(action) },
+			Set:          func(v string) error { return km().SetActionKeys(action, v) },
+			Reset:        func() error { return km().SetActionKeys(action, "default") },
+		}
+	}
+
+	items := []upiSettingItem{
 		// ==================== 1. DISPLAY ====================
 		{
 			ID:           "theme",
@@ -869,18 +980,6 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			Reset:        func() error { return sm.SetTuiMode(tui.TuiMode("regular")) },
 		},
 		{
-			ID:           "show-nyan-cat",
-			Category:     0,
-			Label:        "Show Nyan Cat widget",
-			JSONKey:      "showNyanCat",
-			Description:  "Display the animated Nyan Cat indicator during long autonomous runs.",
-			DefaultValue: "false",
-			Kind:         upiSettingBool,
-			Get:          boolGet(sm.GetShowNyanCat),
-			Set:          boolSet(sm.SetShowNyanCat),
-			Reset:        func() error { return sm.SetShowNyanCat(false) },
-		},
-		{
 			ID:           "quiet-startup",
 			Category:     0,
 			Label:        "Quiet startup",
@@ -987,7 +1086,7 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			Description:  "Global default reasoning effort when starting a new session.",
 			DefaultValue: "medium",
 			Kind:         upiSettingChoice,
-			Choices:      []string{"off", "minimal", "low", "medium", "high", "xhigh"},
+			Choices:      []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"},
 			Get: func() string {
 				if lv := string(sm.GetDefaultThinkingLevel()); lv != "" {
 					return lv
@@ -1188,65 +1287,17 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			"subagents", "maxDepth",
 		),
 		extraBoolItem(
+			"subagents-wait-for-slot", 2,
+			"Wait for free slot (FIFO)", "subagents.waitForSlot",
+			"Queue new subagents when maxConcurrent is reached instead of failing fast (useful for vLLM/Radiance slot caps).",
+			false, "subagents", "waitForSlot",
+		),
+		extraBoolItem(
 			"subagents-cache-reuse", 2,
 			"Forked subagent cache reuse", "subagents.cacheReuse",
 			"Allow forked subagents to reuse the parent conversation prefix for provider KV-cache hits.",
 			true, "subagents", "cacheReuse",
 		),
-		{
-			ID:           "subagents-tier-fast",
-			Category:     2,
-			Label:        "Tier model: fast",
-			JSONKey:      "subagents.tiers.fast",
-			Description:  "Model used when a subagent requests the 'fast' tier (or inherit parent model).",
-			DefaultValue: "(inherit)",
-			Kind:         upiSettingChoice,
-			Choices:      modelChoices,
-			Get:          func() string { return sm.GetExtraString("(inherit)", "subagents", "tiers", "fast") },
-			Set: func(v string) error {
-				if v == "(inherit)" {
-					return sm.SetExtraPath(nil, "subagents", "tiers", "fast")
-				}
-				return sm.SetExtraPath(v, "subagents", "tiers", "fast")
-			},
-			Reset: func() error { return sm.SetExtraPath(nil, "subagents", "tiers", "fast") },
-		},
-		{
-			ID:           "subagents-tier-balanced",
-			Category:     2,
-			Label:        "Tier model: balanced",
-			JSONKey:      "subagents.tiers.balanced",
-			Description:  "Model used when a subagent requests the 'balanced' tier (or inherit parent model).",
-			DefaultValue: "(inherit)",
-			Kind:         upiSettingChoice,
-			Choices:      modelChoices,
-			Get:          func() string { return sm.GetExtraString("(inherit)", "subagents", "tiers", "balanced") },
-			Set: func(v string) error {
-				if v == "(inherit)" {
-					return sm.SetExtraPath(nil, "subagents", "tiers", "balanced")
-				}
-				return sm.SetExtraPath(v, "subagents", "tiers", "balanced")
-			},
-			Reset: func() error { return sm.SetExtraPath(nil, "subagents", "tiers", "balanced") },
-		},
-		{
-			ID:           "subagents-tier-strong",
-			Category:     2,
-			Label:        "Tier model: strong",
-			JSONKey:      "subagents.tiers.strong",
-			Description:  "Model used when a subagent requests the 'strong' tier (or inherit parent model).",
-			DefaultValue: "(inherit)",
-			Kind:         upiSettingChoice,
-			Choices:      modelChoices,
-			Get:          func() string { return sm.GetExtraString("(inherit)", "subagents", "tiers", "strong") },
-			Set: func(v string) error {
-				if v == "(inherit)" {
-					return sm.SetExtraPath(nil, "subagents", "tiers", "strong")
-				}
-				return sm.SetExtraPath(v, "subagents", "tiers", "strong")
-			},
-			Reset: func() error { return sm.SetExtraPath(nil, "subagents", "tiers", "strong") },
-		},
 
 		// ==================== 4. WORKFLOWS ====================
 		extraIntChoiceItem(
@@ -1302,6 +1353,25 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			"Allow /teamwork orchestrator to auto squash-merge verified worker worktrees.",
 			true, "workflows", "teamwork", "autoSquashMerge",
 		),
+		extraBoolItem(
+			"wf-retrace-audit", 3,
+			"RETRACE blind-diff audit", "workflows.retraceAudit",
+			"Run blind backward diff reconstruction (without seeing the task) before auditor reconciliation to break confirmation bias.",
+			true, "workflows", "retraceAudit",
+		),
+		extraBoolItem(
+			"wf-tournament-enabled", 3,
+			"Tournament Best-of-N (opt-in)", "workflows.tournament.enabled",
+			"Expose tournament_solve to /teamwork orchestrators & root for hard bugs (spawns N parallel forked worktrees, filters by tests, synthesizes/picks cleanest verified patch).",
+			false, "workflows", "tournament", "enabled",
+		),
+		extraIntChoiceItem(
+			"wf-tournament-candidates", 3,
+			"Tournament candidates (N)", "workflows.tournament.candidates",
+			"Maximum parallel forked worktree candidates per tournament_solve call (2..5).",
+			3, []string{"2", "3", "4", "5"},
+			"workflows", "tournament", "candidates",
+		),
 		{
 			ID:           "checks-enabled",
 			Category:     3,
@@ -1352,18 +1422,6 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			6000, []string{"4000", "6000", "10000", "16000"},
 			"chatRecall", "defaultMaxChars",
 		),
-		{
-			ID:           "memory-enabled",
-			Category:     4,
-			Label:        "Persistent /memory enabled",
-			JSONKey:      "memory.json: enabled",
-			Description:  "Enable opt-in persistent cross-session memory extension (/memory; stored in memory.json).",
-			DefaultValue: "false",
-			Kind:         upiSettingBool,
-			Get:          func() string { return boolSettingValue(memory.LoadSettings().Enabled) },
-			Set:          func(v string) error { return memory.SaveEnabled(v == "true") },
-			Reset:        func() error { return memory.SaveEnabled(false) },
-		},
 		extraBoolItem(
 			"radiance-autodiscover", 4,
 			"Radiance local auto-discovery", "radiance.autoDiscover",
@@ -1448,6 +1506,17 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			Set:          func(v string) error { return sm.SetTreeFilterMode(v) },
 			Reset:        func() error { return sm.SetTreeFilterMode("default") },
 		},
+		keybindItem("kb-activity-toggle", "Keybind: Activity drawer", "app.activity.toggle", "alt+a", "Toggle the Live Activity drawer."),
+		keybindItem("kb-jobs-hub", "Keybind: Fullscreen Hub", "app.jobs.hub", "alt+j", "Open the Fullscreen Hydra Hub / background jobs view."),
+		keybindItem("kb-model-select", "Keybind: Model selector", "app.model.select", "ctrl+l", "Open the /model selector overlay."),
+		keybindItem("kb-thinking-cycle", "Keybind: Cycle thinking level", "app.thinking.cycle", "shift+tab", "Cycle the active thinking level."),
+		keybindItem("kb-model-cycle", "Keybind: Cycle next model", "app.model.cycleForward", "ctrl+p", "Cycle forward through scoped/enabled models."),
+		keybindItem("kb-tools-expand", "Keybind: Toggle tool output", "app.tools.expand", "ctrl+o", "Expand or collapse tool call outputs."),
+		keybindItem("kb-thinking-toggle", "Keybind: Toggle thinking blocks", "app.thinking.toggle", "ctrl+t", "Show or collapse reasoning/thinking blocks."),
+		keybindItem("kb-deck-chat", "Keybind: Deck tab 1 (Chat)", "app.deck.chat", "alt+1", "Switch focus to the Chat view."),
+		keybindItem("kb-deck-jobs", "Keybind: Deck tab 2 (Hub)", "app.deck.jobs", "alt+2", "Open the Fullscreen Hub tab."),
+		keybindItem("kb-deck-models", "Keybind: Deck tab 3 (Models)", "app.deck.models", "alt+3", "Open the /model panel."),
+		keybindItem("kb-deck-settings", "Keybind: Deck tab 4 (Settings)", "app.deck.settings", "alt+4", "Open the /settings menu."),
 		{
 			ID:           "autocomplete-max-visible",
 			Category:     5,
@@ -1506,7 +1575,270 @@ func buildUpiSettingsItems(m *InteractiveMode, sm *SettingsManager) []upiSetting
 			Set:          boolSet(sm.SetEnableInstallTelemetry),
 			Reset:        func() error { return sm.SetEnableInstallTelemetry(false) },
 		},
+
+		// ==================== 8. VIBECODE ====================
+		{
+			ID:           "vibecode-mode",
+			Category:     7,
+			Label:        "Vibecode default mode",
+			JSONKey:      "vibecode.mode",
+			Description:  "Autonomous workflow orchestration: off (disabled), suggest (confirm via dialog), or auto (fully autonomous, blocks ask_question).",
+			DefaultValue: "off",
+			Kind:         upiSettingChoice,
+			Choices:      []string{"off", "suggest", "auto"},
+			Get: func() string {
+				switch strings.ToLower(sm.GetExtraString("off", "vibecode", "mode")) {
+				case "suggest":
+					return "suggest"
+				case "auto":
+					return "auto"
+				default:
+					return "off"
+				}
+			},
+			Set: func(v string) error {
+				switch strings.ToLower(strings.TrimSpace(v)) {
+				case "off", "suggest", "auto":
+					return sm.SetExtraPath(strings.ToLower(strings.TrimSpace(v)), "vibecode", "mode")
+				default:
+					return fmt.Errorf("invalid vibecode.mode %q (want off, suggest, or auto)", v)
+				}
+			},
+			Reset: func() error { return sm.SetExtraPath(nil, "vibecode", "mode") },
+		},
+		extraBoolItem(
+			"vibecode-allow-hydra", 7,
+			"Allow /hydra dispatch", "vibecode.allow.hydra",
+			"Allow Vibecode to dispatch parallel read-only /hydra research workflows.",
+			true, "vibecode", "allow", "hydra",
+		),
+		extraBoolItem(
+			"vibecode-allow-goal", 7,
+			"Allow /goal dispatch", "vibecode.allow.goal",
+			"Allow Vibecode to dispatch autonomous /goal verification loops.",
+			true, "vibecode", "allow", "goal",
+		),
+		extraBoolItem(
+			"vibecode-allow-teamwork", 7,
+			"Allow /teamwork dispatch", "vibecode.allow.teamwork",
+			"Allow Vibecode to dispatch 3-tier /teamwork multi-agent pipelines.",
+			true, "vibecode", "allow", "teamwork",
+		),
+		extraBoolItem(
+			"vibecode-allow-swarm", 7,
+			"Allow /swarm dispatch", "vibecode.allow.swarm",
+			"Allow Vibecode to dispatch parallel /swarm fan-out worker pools.",
+			true, "vibecode", "allow", "swarm",
+		),
+		extraBoolItem(
+			"vibecode-allow-autoresearch", 7,
+			"Allow /autoresearch dispatch", "vibecode.allow.autoresearch",
+			"Opt-in: allow Vibecode to dispatch unattended /autoresearch experiment loops (off by default).",
+			false, "vibecode", "allow", "autoresearch",
+		),
+		{
+			ID:           "vibecode-model-coordinator",
+			Category:     7,
+			Label:        "Model: coordinator",
+			JSONKey:      "vibecode.models.coordinator",
+			Description:  "Optional model override while Vibecode mode is active (restored on /vibe off unless manually changed).",
+			DefaultValue: "(inherit)",
+			Kind:         upiSettingChoice,
+			Choices:      modelChoices,
+			Get:          func() string { return sm.GetExtraString("(inherit)", "vibecode", "models", "coordinator") },
+			Set: func(v string) error {
+				if v == "" || v == "(inherit)" {
+					return sm.SetExtraPath(nil, "vibecode", "models", "coordinator")
+				}
+				return sm.SetExtraPath(v, "vibecode", "models", "coordinator")
+			},
+			Reset: func() error { return sm.SetExtraPath(nil, "vibecode", "models", "coordinator") },
+		},
+		{
+			ID:           "vibecode-model-hydra",
+			Category:     7,
+			Label:        "Model: /hydra",
+			JSONKey:      "vibecode.models.hydra",
+			Description:  "Optional model override when Vibecode dispatches /hydra (restored when workflow ends).",
+			DefaultValue: "(inherit)",
+			Kind:         upiSettingChoice,
+			Choices:      modelChoices,
+			Get:          func() string { return sm.GetExtraString("(inherit)", "vibecode", "models", "hydra") },
+			Set: func(v string) error {
+				if v == "" || v == "(inherit)" {
+					return sm.SetExtraPath(nil, "vibecode", "models", "hydra")
+				}
+				return sm.SetExtraPath(v, "vibecode", "models", "hydra")
+			},
+			Reset: func() error { return sm.SetExtraPath(nil, "vibecode", "models", "hydra") },
+		},
+		{
+			ID:           "vibecode-model-goal",
+			Category:     7,
+			Label:        "Model: /goal",
+			JSONKey:      "vibecode.models.goal",
+			Description:  "Optional model override when Vibecode dispatches /goal (restored when workflow ends).",
+			DefaultValue: "(inherit)",
+			Kind:         upiSettingChoice,
+			Choices:      modelChoices,
+			Get:          func() string { return sm.GetExtraString("(inherit)", "vibecode", "models", "goal") },
+			Set: func(v string) error {
+				if v == "" || v == "(inherit)" {
+					return sm.SetExtraPath(nil, "vibecode", "models", "goal")
+				}
+				return sm.SetExtraPath(v, "vibecode", "models", "goal")
+			},
+			Reset: func() error { return sm.SetExtraPath(nil, "vibecode", "models", "goal") },
+		},
+		{
+			ID:           "vibecode-model-teamwork",
+			Category:     7,
+			Label:        "Model: /teamwork",
+			JSONKey:      "vibecode.models.teamwork",
+			Description:  "Optional model override when Vibecode dispatches /teamwork (restored when workflow ends).",
+			DefaultValue: "(inherit)",
+			Kind:         upiSettingChoice,
+			Choices:      modelChoices,
+			Get:          func() string { return sm.GetExtraString("(inherit)", "vibecode", "models", "teamwork") },
+			Set: func(v string) error {
+				if v == "" || v == "(inherit)" {
+					return sm.SetExtraPath(nil, "vibecode", "models", "teamwork")
+				}
+				return sm.SetExtraPath(v, "vibecode", "models", "teamwork")
+			},
+			Reset: func() error { return sm.SetExtraPath(nil, "vibecode", "models", "teamwork") },
+		},
+		{
+			ID:           "vibecode-model-swarm",
+			Category:     7,
+			Label:        "Model: /swarm",
+			JSONKey:      "vibecode.models.swarm",
+			Description:  "Optional model override when Vibecode dispatches /swarm (restored when workflow ends).",
+			DefaultValue: "(inherit)",
+			Kind:         upiSettingChoice,
+			Choices:      modelChoices,
+			Get:          func() string { return sm.GetExtraString("(inherit)", "vibecode", "models", "swarm") },
+			Set: func(v string) error {
+				if v == "" || v == "(inherit)" {
+					return sm.SetExtraPath(nil, "vibecode", "models", "swarm")
+				}
+				return sm.SetExtraPath(v, "vibecode", "models", "swarm")
+			},
+			Reset: func() error { return sm.SetExtraPath(nil, "vibecode", "models", "swarm") },
+		},
+		{
+			ID:           "vibecode-model-autoresearch",
+			Category:     7,
+			Label:        "Model: /autoresearch",
+			JSONKey:      "vibecode.models.autoresearch",
+			Description:  "Optional model override when Vibecode dispatches /autoresearch (restored when workflow ends).",
+			DefaultValue: "(inherit)",
+			Kind:         upiSettingChoice,
+			Choices:      modelChoices,
+			Get:          func() string { return sm.GetExtraString("(inherit)", "vibecode", "models", "autoresearch") },
+			Set: func(v string) error {
+				if v == "" || v == "(inherit)" {
+					return sm.SetExtraPath(nil, "vibecode", "models", "autoresearch")
+				}
+				return sm.SetExtraPath(v, "vibecode", "models", "autoresearch")
+			},
+			Reset: func() error { return sm.SetExtraPath(nil, "vibecode", "models", "autoresearch") },
+		},
+		extraIntChoiceItem(
+			"vibecode-max-per-turn", 7,
+			"Max dispatches per user turn", "vibecode.maxDispatchesPerTurn",
+			"Maximum sequential workflow dispatches per user turn (0 = unlimited).",
+			2, []string{"1", "2", "3", "5", "0"},
+			"vibecode", "maxDispatchesPerTurn",
+		),
+		extraIntChoiceItem(
+			"vibecode-max-per-session", 7,
+			"Max dispatches per session", "vibecode.maxDispatchesPerSession",
+			"Maximum total Vibecode workflow dispatches per session (0 = unlimited).",
+			10, []string{"5", "10", "20", "50", "0"},
+			"vibecode", "maxDispatchesPerSession",
+		),
 	}
+
+	// ==================== 9. EXTENSIONS (microPi-Plugins) ====================
+	items = append(items,
+		upiSettingItem{
+			ID:           "plugins-sync",
+			Category:     8,
+			Label:        "Sync / Update plugin repo",
+			JSONKey:      "plugins.sync",
+			Description:  "Clone or git-pull the microPi-Plugins repository into your agent plugins folder and refresh available plugins.",
+			DefaultValue: "not installed",
+			Kind:         upiSettingAction,
+			Get: func() string {
+				if IsPluginRepoInstalled(sm) {
+					return "installed (Enter to update)"
+				}
+				return "not installed (Enter to download)"
+			},
+			Action: func() (string, bool, error) {
+				msg, err := SyncPluginRepo(context.Background(), sm)
+				if err != nil {
+					return "", false, err
+				}
+				return msg, true, nil
+			},
+		},
+		upiSettingItem{
+			ID:           "plugins-repo-url",
+			Category:     8,
+			Label:        "Plugin repository URL",
+			JSONKey:      "upi.pluginRepoUrl",
+			Description:  "Git repository URL used to download extensions and skill packs (default: Code000-211/microPi-Plugins).",
+			DefaultValue: DefaultPluginRepoURL,
+			Kind:         upiSettingText,
+			Get:          func() string { return PluginRepoURL(sm) },
+			Set: func(v string) error {
+				v = strings.TrimSpace(v)
+				if v == "" || v == DefaultPluginRepoURL {
+					return sm.SetExtraPath(nil, "upi", "pluginRepoUrl")
+				}
+				return sm.SetExtraPath(v, "upi", "pluginRepoUrl")
+			},
+			Reset: func() error { return sm.SetExtraPath(nil, "upi", "pluginRepoUrl") },
+		},
+	)
+
+	for _, entry := range DiscoverPluginCatalog(sm) {
+		e := entry
+		jsonKey := "extensions"
+		if e.Kind == UpiPluginKindSkillPack {
+			jsonKey = "skills"
+		}
+		items = append(items, upiSettingItem{
+			ID:           "plugin-" + e.ID,
+			Category:     8,
+			Label:        e.Name,
+			JSONKey:      jsonKey + ":" + e.RelPath,
+			Description:  e.Description + " Press Enter to install & toggle on/off.",
+			DefaultValue: "disabled",
+			Kind:         upiSettingAction,
+			Get:          func() string { return PluginEntryStatus(sm, e) },
+			Action: func() (string, bool, error) {
+				enable := PluginEntryStatus(sm, e) != "enabled"
+				msg, err := SetPluginEntryEnabled(context.Background(), sm, e, enable)
+				if err != nil {
+					return "", false, err
+				}
+				// µPi: always rebuild so declarative plugin settings appear/disappear live.
+				return msg, true, nil
+			},
+			Reset: func() error {
+				_, err := SetPluginEntryEnabled(context.Background(), sm, e, false)
+				return err
+			},
+		})
+	}
+
+	// µPi: append generic declarative plugin settings declared via settings.schema.json.
+	items = append(items, BuildPluginSettingsItems(sm)...)
+
+	return items
 }
 
 func availableSettingsThemes() []string {

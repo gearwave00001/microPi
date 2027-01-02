@@ -239,7 +239,7 @@ func TestSwarmLifecycleBoardAndSynthesis(t *testing.T) {
 	if p != 1 || r != 1 || d != 1 || f != 0 {
 		t.Fatalf("counts = (%d,%d,%d,%d), want (1,1,1,0)", p, r, d, f)
 	}
-	if ctxMsg := ctrl.swarmContextMessage(); !strings.Contains(ctxMsg, "FAN-OUT / FAN-IN") || !strings.Contains(ctxMsg, "total=3 pending=1 running=1 done=1 failed=0") {
+	if ctxMsg := ctrl.swarmContextMessage(); !strings.Contains(ctxMsg, "SELF-MANAGING AGENT TEAM") || !strings.Contains(ctxMsg, "total=3 pending=1 running=1 done=1 failed=0") {
 		t.Fatalf("unexpected swarmContextMessage:\n%s", ctxMsg)
 	}
 
@@ -273,7 +273,7 @@ func TestSwarmLifecycleBoardAndSynthesis(t *testing.T) {
 func TestSwarmErrorRetryBackoffAndSecondWave(t *testing.T) {
 	speccov.SatisfiesLeanClaim(t, "SW-RETRY-NO-DUPLICATE:19d6c5e2450a")
 	sess, _ := newWorkflowTestSession(t, func(req ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
-		if promptContains(req, "Perform an independent adversarial audit of this /swarm run") {
+		if promptContains(req, "Perform an independent scoped audit of this /swarm run") {
 			return verdictTurn("v-pass", "pass", "Both waves cover the Original Objective.")
 		}
 		return []ai.AssistantContentBlock{ai.TextContent{Text: "worker completed cleanly"}}
@@ -1067,5 +1067,41 @@ func TestTeamworkMergeWorktreeEnforcesDepsSatisfied(t *testing.T) {
 	}
 	if status := ctrl.Snapshot().Teamwork.Tasks[1].Status; status != "done" {
 		t.Fatalf("T2 status = %q, want done", status)
+	}
+}
+
+// µPi: guards that when all SilentParent /swarm workers finish, swarmTick wakes the root
+// coordinator automatically via a TriggerTurn steer message (since BackgroundJobs().SendMessage("swarm", root, ...)
+// has no registered "swarm" job and does not trigger JobReporter).
+func TestSwarmWaveDrainWakesCoordinator(t *testing.T) {
+	rootWoke := make(chan struct{}, 1)
+	sess, _ := newWorkflowTestSession(t, func(req ai.TranscriptContext, _ int) []ai.AssistantContentBlock {
+		if promptContains(req, "[Automatic µPi message: swarm wave complete]") {
+			select {
+			case rootWoke <- struct{}{}:
+			default:
+			}
+			return []ai.AssistantContentBlock{ai.TextContent{Text: "wave complete acknowledged"}}
+		}
+		return []ai.AssistantContentBlock{ai.TextContent{Text: "worker unit finished"}}
+	}, newFakeAskUI(), nil)
+	ctx := sessionTestCtx(sess)
+	ctrl := forSession(sess, nil)
+	ctrl.startSwarm("Verify wave drain wakes root coordinator")
+
+	dispatchTool := swarmDispatchTool(nil)
+	if _, err := dispatchTool.Execute(ctx, "d1", json.RawMessage(`{"units":[{"id":"U1","title":"single unit","prompt":"do unit work"}]}`), nil); err != nil {
+		t.Fatalf("swarm_dispatch failed: %v", err)
+	}
+
+	select {
+	case <-rootWoke:
+		// Stop swarm promptly so onSwarmBeforeSettle does not loop nudges on the mock provider.
+		ctrl.stopSwarm("")
+	case <-time.After(5 * time.Second):
+		ctrl.mu.Lock()
+		units := ctrl.swarm.board.Units
+		ctrl.mu.Unlock()
+		t.Fatalf("timed out waiting for root coordinator wakeup after swarm wave drained; units=%+v", units)
 	}
 }

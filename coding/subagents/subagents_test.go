@@ -727,7 +727,7 @@ func TestSubagentNoWriteGuardTTYFoldAndSilencedSendMessage(t *testing.T) {
 	}
 
 	// Direct unit check on parseReadOnlyBashInput for non-bool tty before schema coercion.
-	if _, _, reason := parseReadOnlyBashInput(map[string]any{"command": "ls", "tty": "false"}); reason == "" {
+	if _, _, reason := ParseReadOnlyBashInput(map[string]any{"command": "ls", "tty": "false"}); reason == "" {
 		t.Fatal("expected parseReadOnlyBashInput to reject non-bool tty")
 	}
 

@@ -17,6 +17,7 @@ import (
 	"golang.org/x/term"
 
 	"github.com/MichaelKinsy/PiG/agent"
+	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding/extension"
 	"github.com/MichaelKinsy/PiG/internal/codingagent/tools"
 	"github.com/MichaelKinsy/PiG/internal/nodeerrno"
@@ -1029,7 +1030,9 @@ func (m *InteractiveMode) handleEditorAction(ctx context.Context, action keyActi
 		return nil
 	}
 
-	switch resolveOutcome(action, m.isIdle, editorEmpty) {
+	// µPi: combine m.isIdle with !m.runStreaming() so Esc always aborts even when a run was started
+	// directly on the Session (e.g. plan approval via SendUserMessage) before AgentStartEvent is processed.
+	switch resolveOutcome(action, m.isIdle && !m.runStreaming(), editorEmpty) {
 	case outcomeExit:
 		m.requestShutdown()
 		return nil
@@ -1391,6 +1394,54 @@ func (m *InteractiveMode) restoreQueuedMessagesToEditor(abort bool) int {
 		m.abortRun(m.runCtx)
 	}
 	return len(texts)
+}
+
+// µPi: forceSendQueuedMessages interrupts the active run and immediately schedules
+// all queued steering/follow-up user messages as a fresh turn (triggered by pressing
+// Enter a second time on an empty editor while messages are queued during a stream).
+func (m *InteractiveMode) forceSendQueuedMessages(ctx context.Context) bool {
+	if m.isCompacting || !m.runStreaming() || m.agent == nil {
+		return false
+	}
+	steering, followUps := m.agent.PendingMessages()
+	var texts []string
+	var images []ai.ImageContent
+	appendQueued := func(msgs []agent.AgentMessage) {
+		for _, msg := range msgs {
+			if msg.User == nil {
+				continue
+			}
+			if t := strings.TrimSpace(extractAgentMessageText(msg)); t != "" {
+				texts = append(texts, t)
+			}
+			if blocks, ok := msg.User.Content.(ai.UserContentBlocks); ok {
+				for _, b := range blocks {
+					if img, ok := b.(ai.ImageContent); ok && img.Data != "" && img.MimeType != "" {
+						images = append(images, img)
+					}
+				}
+			}
+		}
+	}
+	appendQueued(steering)
+	appendQueued(followUps)
+	if len(texts) == 0 && len(images) == 0 {
+		return false
+	}
+	m.agent.ClearQueuedUserMessages()
+	m.updatePendingMessagesDisplay()
+	combined := strings.Join(texts, "\n\n")
+	m.heldPrompts = append(m.heldPrompts, heldPrompt{
+		ctx:     ctx,
+		text:    combined,
+		images:  images,
+		session: m.opts.SessionHandle,
+	})
+	m.runHeldPrompts()
+	m.wakeUserInput()
+	m.abortRun(m.runCtx)
+	m.showStatus("Interrupting to send queued message...")
+	return true
 }
 
 // abortRun requests the Session's owned abort without cancelling its caller lifetime. Raw-agent modes cancel and renew their local run context.

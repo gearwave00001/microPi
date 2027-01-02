@@ -25,6 +25,94 @@ func upiAnsiRGB(r, g, b uint8, bg bool, mode tui.TerminalColorMode) string {
 	return tui.ForegroundAnsi(c, mode)
 }
 
+func upiContrastInk(bg tui.RgbColor, mode tui.TerminalColorMode) string {
+	darkInk := tui.RgbColor{R: 0x14, G: 0x17, B: 0x1E}
+	lightInk := tui.RgbColor{R: 0xFF, G: 0xFF, B: 0xFF}
+	ink := darkInk
+	if tui.WcagContrast(lightInk, bg) > tui.WcagContrast(darkInk, bg) {
+		ink = lightInk
+	}
+	return tui.ForegroundAnsi(tui.RgbColorValue(ink), mode)
+}
+
+// upiChromePalette holds resolved ANSI escape sequences for µPi chrome surfaces
+// (Live Activity HUD, O2 Powerline bar, keybar, /settings, /model, Hydra grid),
+// derived from the active tui.Theme so switching or previewing themes styles
+// the entire TUI rather than remaining hardcoded to Obsidian & Gold.
+type upiChromePalette struct {
+	accent     string
+	accentBold string
+	accentSoft string
+	accentBg   string
+	pillFg     string
+	pillActive string
+	link       string
+	success    string
+	warning    string
+	err        string
+	text       string
+	muted      string
+	dim        string
+	border     string
+	barBg      string
+	cardBg     string
+	selBg      string
+}
+
+func upiChromePaletteFor(theme *tui.Theme) upiChromePalette {
+	if theme == nil || theme.GetResolvedThemeColors() == nil {
+		theme = tui.ActiveTheme()
+	}
+	mode := theme.GetColorMode()
+	colors := theme.Colors()
+
+	accent := theme.GetFgAnsi("accent")
+	accentColor := colors["accent"]
+	var accentBg, pillFg string
+	if accentColor != nil {
+		accentBg = tui.BackgroundAnsi(accentColor, mode)
+		pillFg = upiContrastInk(tui.ColorToRgb(accentColor), mode)
+	}
+
+	barBg := theme.GetBgAnsi("toolPendingBg")
+	if barBg == "" {
+		barBg = theme.GetBgAnsi("userMessageBg")
+	}
+	cardBg := theme.GetBgAnsi("userMessageBg")
+	if cardBg == "" {
+		cardBg = barBg
+	}
+	selBg := theme.GetBgAnsi("selectedBg")
+	if selBg == "" {
+		selBg = barBg
+	}
+
+	accentSoft := theme.GetFgAnsi("customMessageLabel")
+	if accentSoft == "" {
+		accentSoft = accent
+	}
+
+	return upiChromePalette{
+		accent:     accent,
+		accentBold: "\x1b[1m" + accent,
+		accentSoft: accentSoft,
+		accentBg:   accentBg,
+		pillFg:     pillFg,
+		pillActive: "\x1b[1m" + pillFg + accentBg,
+		link:       theme.GetFgAnsi("mdLink"),
+		success:    theme.GetFgAnsi("success"),
+		warning:    theme.GetFgAnsi("warning"),
+		err:        theme.GetFgAnsi("error"),
+		text:       theme.GetFgAnsi("text"),
+		muted:      theme.GetFgAnsi("muted"),
+		dim:        theme.GetFgAnsi("dim"),
+		border:     theme.GetFgAnsi("borderMuted"),
+		barBg:      barBg,
+		cardBg:     cardBg,
+		selBg:      selBg,
+	}
+}
+
 // UpiLiveHUD implements the collapsible Live Activity drawer mounted directly
 // above the composer:
 //   - Expanded (default): bordered drawer showing running agents/jobs, live
@@ -139,13 +227,14 @@ func renderContextGauge(pct float64, barWidth int, mode tui.TerminalColorMode) s
 		pctTenths = 1
 	}
 	filled := int(contextGaugeFilledU64(pctTenths, uint64(barWidth)))
-	fillColor := upiAnsiRGB(0xD4, 0xA9, 0x53, false, mode) // calm brushed gold
+	pal := upiChromePaletteFor(tui.ActiveTheme().WithColorMode(mode))
+	fillColor := pal.accent
 	if clamped >= 85 {
-		fillColor = upiAnsiRGB(0xD9, 0x82, 0x8B, false, mode) // muted coral
+		fillColor = pal.err
 	} else if clamped >= 65 {
-		fillColor = upiAnsiRGB(0xD8, 0xA8, 0x78, false, mode) // warm sand
+		fillColor = pal.warning
 	}
-	emptyColor := upiAnsiRGB(0x4A, 0x52, 0x64, false, mode)
+	emptyColor := pal.border
 	return fillColor + strings.Repeat("━", filled) + emptyColor + strings.Repeat("─", barWidth-filled)
 }
 
@@ -155,15 +244,16 @@ func (h *UpiLiveHUD) Render(width int) []string {
 	}
 	theme := tui.ActiveTheme()
 	mode := theme.GetColorMode()
+	pal := upiChromePaletteFor(theme)
 	reset := "\x1b[0m"
-	goldFg := upiAnsiRGB(0xD4, 0xA9, 0x53, false, mode)
-	goldLightFg := upiAnsiRGB(0xDF, 0xC5, 0x8B, false, mode)
-	skyFg := upiAnsiRGB(0x82, 0xB1, 0xD8, false, mode)
-	emeraldFg := upiAnsiRGB(0x7D, 0xC4, 0x9A, false, mode)
-	roseFg := upiAnsiRGB(0xD9, 0x82, 0x8B, false, mode)
-	mutedFg := upiAnsiRGB(0x9B, 0xA5, 0xB8, false, mode)
-	dimFg := upiAnsiRGB(0x6E, 0x78, 0x8C, false, mode)
-	borderFg := upiAnsiRGB(0x46, 0x50, 0x64, false, mode)
+	goldFg := pal.accent
+	goldLightFg := pal.accentSoft
+	skyFg := pal.link
+	emeraldFg := pal.success
+	roseFg := pal.err
+	mutedFg := pal.muted
+	dimFg := pal.dim
+	borderFg := pal.border
 
 	// Gather live (non-terminal) jobs & agents only — history lives in the Alt+J Fullscreen Hub.
 	var activeJobs []jobs.Job
@@ -213,18 +303,21 @@ func (h *UpiLiveHUD) Render(width int) []string {
 	}
 
 	// Build telemetry segment (context gauge + tokens)
+	// Close faint (SGR 22) after dimFg so system themes with dimTokens["dim"]
+	// do not bleed faintness into subsequent accent/metric segments.
+	noFaint := tui.SGRBoldDimReset
 	var tele strings.Builder
 	if hasCtx {
-		tele.WriteString(dimFg + "Ctx " + goldLightFg + fmt.Sprintf("%.1f%%", ctxPct) + " ")
+		tele.WriteString(dimFg + "Ctx " + noFaint + goldLightFg + fmt.Sprintf("%.1f%%", ctxPct) + " ")
 		tele.WriteString(renderContextGauge(ctxPct, 8, mode))
 	} else {
-		tele.WriteString(dimFg + "Ctx " + mutedFg + "— " + renderContextGauge(0, 8, mode))
+		tele.WriteString(dimFg + "Ctx " + noFaint + mutedFg + "— " + noFaint + renderContextGauge(0, 8, mode))
 	}
 	if inTok > 0 || outTok > 0 {
-		tele.WriteString(dimFg + "  " + mutedFg + "↑" + formatTokens(inTok) + " ↓" + formatTokens(outTok))
+		tele.WriteString(dimFg + "  " + noFaint + mutedFg + "↑" + formatTokens(inTok) + " ↓" + formatTokens(outTok))
 	}
 	if thinking != "" && thinking != "off" {
-		tele.WriteString(dimFg + "  " + goldFg + thinking)
+		tele.WriteString(dimFg + "  " + noFaint + goldFg + thinking)
 	}
 
 	// Expanded Live Activity Drawer above composer (transparent terminal bg, crisp slate/gold border)
@@ -252,8 +345,10 @@ func (h *UpiLiveHUD) Render(width int) []string {
 	}
 
 	// Top border with embedded title & collapse hint (╭─ ... ─╮, overhead = 4)
+	hubKey := h.m.actionKeyLabel("app.jobs.hub", "alt+j")
+	actKey := h.m.actionKeyLabel("app.activity.toggle", "alt+a")
 	title := " " + goldLightFg + "\x1b[1mLive Activity" + reset + borderFg + " "
-	badge := dimFg + fmt.Sprintf(" %d agents · %d jobs · alt+j hub [▾ alt+a] ", runningAgents, runningJobs)
+	badge := dimFg + fmt.Sprintf(" %d agents · %d jobs · %s hub [▾ %s] ", runningAgents, runningJobs, hubKey, actKey)
 	titleW := widthx.VisibleWidth(title)
 	badgeW := widthx.VisibleWidth(badge)
 	var topInner string
@@ -286,7 +381,7 @@ func (h *UpiLiveHUD) Render(width int) []string {
 	if len(activeJobs) == 0 {
 		msg := "No active agents or background jobs. Try /swarm, /teamwork, or !cmd."
 		if finishedCount > 0 {
-			msg = fmt.Sprintf("No active agents or jobs (%d in alt+j hub history).", finishedCount)
+			msg = fmt.Sprintf("No active agents or jobs (%d in %s hub history).", finishedCount, hubKey)
 		}
 		lines = append(lines, boxRow(dimFg+msg))
 	} else {
@@ -333,7 +428,7 @@ func (h *UpiLiveHUD) Render(width int) []string {
 	// Live inter-agent message ticker when agents are actively talking (teamwork / swarm).
 	if len(activeJobs) > 0 && h.m.opts.BackgroundJobs != nil {
 		if msgs := h.m.opts.BackgroundJobs.Messages(""); len(msgs) > 0 {
-			divTitle := dimFg + "Messages (" + fmt.Sprintf("%d", len(msgs)) + ", f in alt+j for full feed)" + borderFg + " "
+			divTitle := dimFg + "Messages (" + fmt.Sprintf("%d", len(msgs)) + ", f in " + hubKey + " for full feed)" + borderFg + " "
 			divTrim := widthx.TruncateToWidth(divTitle, innerBudget, "…", false)
 			divFill := max(0, innerBudget-widthx.VisibleWidth(divTrim))
 			lines = append(lines, borderFg+"├─ "+divTrim+borderFg+strings.Repeat("─", divFill)+"┤"+reset)
@@ -536,26 +631,43 @@ func (m *InteractiveMode) activateUpiDeckTab(tabID string) {
 	}
 }
 
-// handleUpiDeckKey intercepts µPi Deck shortcuts (Alt+A for Live Activity drawer,
-// Alt+1..Alt+4 for Chat/Hub/Models/Settings) before normal editor input when MicroPiUI is active.
+func (m *InteractiveMode) actionKeyLabel(action, fallback string) string {
+	if m != nil && m.keybindings != nil {
+		if keys := m.keybindings.GetKeys(action); len(keys) > 0 {
+			return string(keys[0])
+		}
+		return "off"
+	}
+	return fallback
+}
+
+func (m *InteractiveMode) matchesDeckAction(data, action, fallbackKey string) bool {
+	if m != nil && m.keybindings != nil {
+		return m.keybindings.Matches(data, action)
+	}
+	return tui.MatchesKeyID(data, fallbackKey)
+}
+
+// handleUpiDeckKey intercepts µPi Deck shortcuts (configurable via keybindings.json and
+// /settings Tab 6: app.activity.toggle, app.deck.chat/jobs/models/settings) before normal editor input.
 func (m *InteractiveMode) handleUpiDeckKey(data string) bool {
 	if !m.opts.MicroPiUI {
 		return false
 	}
 	switch {
-	case tui.MatchesKeyID(data, "alt+a"):
+	case m.matchesDeckAction(data, "app.activity.toggle", "alt+a"):
 		m.scheduleUpiDeckAction(func() { m.toggleUpiActivityDrawer() })
 		return true
-	case tui.MatchesKeyID(data, "alt+1"):
+	case m.matchesDeckAction(data, "app.deck.chat", "alt+1"):
 		m.requestUpiDeckTab("chat")
 		return true
-	case tui.MatchesKeyID(data, "alt+2"):
+	case m.matchesDeckAction(data, "app.deck.jobs", "alt+2"):
 		m.requestUpiDeckTab("jobs")
 		return true
-	case tui.MatchesKeyID(data, "alt+3"):
+	case m.matchesDeckAction(data, "app.deck.models", "alt+3"):
 		m.requestUpiDeckTab("models")
 		return true
-	case tui.MatchesKeyID(data, "alt+4"):
+	case m.matchesDeckAction(data, "app.deck.settings", "alt+4"):
 		m.requestUpiDeckTab("settings")
 		return true
 	}
@@ -605,20 +717,21 @@ func (p *UpiPowerlineBar) Render(width int) []string {
 	if width <= 0 {
 		return nil
 	}
-	mode := tui.ActiveTheme().GetColorMode()
+	theme := tui.ActiveTheme()
+	mode := theme.GetColorMode()
+	pal := upiChromePaletteFor(theme)
 	reset := "\x1b[0m"
-	// Keep RGB spread < 10 so tui.rgbToAnsi256 uses the neutral grayscale ramp (236) instead of 6x6x6 cube blue (#00005F).
-	barBg := upiAnsiRGB(0x2B, 0x2D, 0x33, true, mode)
-	goldBg := upiAnsiRGB(0xD4, 0xA9, 0x53, true, mode)
-	darkFg := upiAnsiRGB(0x14, 0x17, 0x1E, false, mode)
-	goldFg := upiAnsiRGB(0xD4, 0xA9, 0x53, false, mode)
-	goldLightFg := upiAnsiRGB(0xDF, 0xC5, 0x8B, false, mode)
-	skyFg := upiAnsiRGB(0x82, 0xB1, 0xD8, false, mode)
-	emeraldFg := upiAnsiRGB(0x7D, 0xC4, 0x9A, false, mode)
-	textFg := upiAnsiRGB(0xE2, 0xE6, 0xEE, false, mode)
-	mutedFg := upiAnsiRGB(0x9B, 0xA5, 0xB8, false, mode)
-	dimFg := upiAnsiRGB(0x6E, 0x78, 0x8C, false, mode)
-	sepFg := upiAnsiRGB(0x46, 0x50, 0x64, false, mode)
+	barBg := pal.barBg
+	goldBg := pal.accentBg
+	darkFg := pal.pillFg
+	goldFg := pal.accent
+	goldLightFg := pal.accentSoft
+	skyFg := pal.link
+	emeraldFg := pal.success
+	textFg := pal.text
+	mutedFg := pal.muted
+	dimFg := pal.dim
+	sepFg := pal.border
 	sep := sepFg + " │ "
 
 	// Gather live jobs/agents
@@ -700,20 +813,21 @@ func (p *UpiPowerlineBar) Render(width int) []string {
 	if len(actParts) == 0 {
 		actParts = append(actParts, emeraldFg+"● "+mutedFg+"ready")
 	}
-	actSeg := strings.Join(actParts, dimFg+" · ") + " " + dimFg + "[alt+a]"
+	actSeg := strings.Join(actParts, dimFg+" · ") + " " + dimFg + "[" + p.m.actionKeyLabel("app.activity.toggle", "alt+a") + "]"
 	left.WriteString(actSeg)
 	col += widthx.VisibleWidth(actSeg)
 	actEnd := col
 
 	// 4. Context gauge (when room allows)
+	noFaint := tui.SGRBoldDimReset
 	var ctxSeg string
 	if hasCtx {
-		ctxSeg = dimFg + "Ctx " + goldLightFg + fmt.Sprintf("%.1f%%", ctxPct) + " " + renderContextGauge(ctxPct, 8, mode)
+		ctxSeg = dimFg + "Ctx " + noFaint + goldLightFg + fmt.Sprintf("%.1f%%", ctxPct) + " " + renderContextGauge(ctxPct, 8, mode)
 	} else {
-		ctxSeg = dimFg + "Ctx " + mutedFg + "— " + renderContextGauge(0, 8, mode)
+		ctxSeg = dimFg + "Ctx " + noFaint + mutedFg + "— " + noFaint + renderContextGauge(0, 8, mode)
 	}
 	if col+3+widthx.VisibleWidth(ctxSeg)+24 <= width {
-		left.WriteString(sep + ctxSeg)
+		left.WriteString(noFaint + sep + ctxSeg)
 		col += 3 + widthx.VisibleWidth(ctxSeg)
 	}
 
@@ -722,14 +836,14 @@ func (p *UpiPowerlineBar) Render(width int) []string {
 	if inTok > 0 || outTok > 0 {
 		tokPart = mutedFg + "↑" + formatTokens(inTok) + " ↓" + formatTokens(outTok)
 		if cacheHit != nil {
-			tokPart += " " + skyFg + fmt.Sprintf("CH%.0f%%", *cacheHit)
+			tokPart += " " + noFaint + skyFg + fmt.Sprintf("CH%.0f%%", *cacheHit)
 		}
 	}
 	var modPart string
 	if modelID != "" {
-		modPart = textFg + "\x1b[1m" + modelID + reset + barBg
+		modPart = noFaint + textFg + "\x1b[1m" + modelID + reset + barBg
 		if thinking != "" && thinking != "off" {
-			modPart += dimFg + " · " + goldFg + "\x1b[1m" + thinking + reset + barBg
+			modPart += dimFg + " · " + noFaint + goldFg + "\x1b[1m" + thinking + reset + barBg
 		}
 	}
 
@@ -798,14 +912,14 @@ func (UpiKeyBar) Render(width int) []string {
 	if width <= 0 {
 		return nil
 	}
-	mode := tui.ActiveTheme().GetColorMode()
+	pal := upiChromePaletteFor(tui.ActiveTheme())
 	reset := "\x1b[0m"
-	keyFg := upiAnsiRGB(0xB8, 0xA8, 0x82, false, mode)
-	mutedFg := upiAnsiRGB(0x7E, 0x88, 0x9C, false, mode)
-	dimFg := upiAnsiRGB(0x56, 0x60, 0x74, false, mode)
+	keyFg := pal.accentSoft
+	mutedFg := pal.muted
+	dimFg := pal.dim
 
 	hint := func(k, desc string) string {
-		return keyFg + k + reset + " " + mutedFg + desc
+		return tui.SGRBoldDimReset + keyFg + k + reset + " " + mutedFg + desc
 	}
 	sep := dimFg + "  ·  "
 	content := " " + strings.Join([]string{

@@ -92,6 +92,8 @@ type DefaultResourceLoaderOptions struct {
 	NoPromptTemplates bool
 	// NoContextFiles loads no AGENTS.md or CLAUDE.md context files.
 	NoContextFiles bool
+	// NoProjectContextFiles withholds project AGENTS.md/CLAUDE.md context files (and suppresses project snapshot and docsearch recall) while keeping global <agentDir>/ context files.
+	NoProjectContextFiles bool
 	// SystemPrompt is the system prompt text, or the path of a file holding it, that replaces discovery of SYSTEM.md. Nil discovers SYSTEM.md.
 	SystemPrompt *string
 	// AppendSystemPrompt is the appended texts, or paths of files holding them, that replace discovery of APPEND_SYSTEM.md. Nil discovers it; an empty non-nil list appends nothing.
@@ -288,7 +290,11 @@ func (l *DefaultResourceLoader) discover(ctx context.Context, preTrust *LoadExte
 	}
 	agentsFiles := AgentsFilesResult{AgentsFiles: []ContextFile{}}
 	if !l.options.NoContextFiles {
-		agentsFiles.AgentsFiles = icodingagent.LoadProjectContextFiles(l.cwd, l.agentDir)
+		if l.options.NoProjectContextFiles {
+			agentsFiles.AgentsFiles = icodingagent.LoadProjectContextFilesScoped(l.cwd, l.agentDir, false)
+		} else {
+			agentsFiles.AgentsFiles = icodingagent.LoadProjectContextFiles(l.cwd, l.agentDir)
+		}
 	}
 	if l.options.AgentsFilesOverride != nil {
 		agentsFiles = l.options.AgentsFilesOverride(agentsFiles)

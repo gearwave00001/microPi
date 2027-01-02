@@ -295,11 +295,10 @@ func (h *JobHubComponent) renderGridPane(t *tui.Theme, j jobs.Job, selected bool
 		return nil
 	}
 	reset := "\x1b[0m"
-	// 256-color grayscale-safe charcoal slate (spread <= 8 -> clean 236, never neon blue).
-	barBg := upiAnsiRGB(0x2B, 0x2D, 0x33, true, mode)
-	cardBg := upiAnsiRGB(0x28, 0x2A, 0x2F, true, mode)
-	darkFg := upiAnsiRGB(0x14, 0x17, 0x1E, false, mode)
-	goldFg := upiAnsiRGB(0xD4, 0xA9, 0x53, false, mode)
+	pal := upiChromePaletteFor(t.WithColorMode(mode))
+	barBg := pal.barBg
+	cardBg := pal.cardBg
+	goldFg := pal.accent
 
 	style := jobStatusStyles[j.Status]
 	if style.color == "" {
@@ -318,6 +317,7 @@ func (h *JobHubComponent) renderGridPane(t *tui.Theme, j jobs.Job, selected bool
 	rgb := agentAccentRGB(j.ID)
 	agentFg := upiAnsiRGB(rgb[0], rgb[1], rgb[2], false, mode)
 	agentBg := upiAnsiRGB(rgb[0], rgb[1], rgb[2], true, mode)
+	darkFg := upiContrastInk(tui.RgbColor{R: float64(rgb[0]), G: float64(rgb[1]), B: float64(rgb[2])}, mode)
 
 	// Row 0: Miniature µPi Powerline-style header bar
 	var leftHead string

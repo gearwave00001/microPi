@@ -292,6 +292,8 @@ type SlashContext struct {
 	SwitchTuiMode func(mode string) bool
 	// ShowSettingsSelector builds the settings selector with done and presents it, blocking until done runs. Upstream's showSelector((done) => ...) does the same.
 	ShowSettingsSelector func(build func(done func()) *SettingsSelectorComponent)
+	// ShowModelsMenu opens the OMP-style /model roles, thinking & fallbacks overlay.
+	ShowModelsMenu func()
 	// PreviewTheme applies a theme setting without saving it. Used by the selector's theme submenu.
 	PreviewTheme func(setting string)
 	// ThemeSelection returns the theme setting in effect, or "" when there is none.
@@ -680,7 +682,7 @@ func upstreamBuiltinCommandNames() map[string]struct{} {
 func defaultBuiltins() []BuiltinSlashCommand {
 	cmds := []BuiltinSlashCommand{
 		{Name: "settings", Group: "Config", Description: "Open settings menu", Handler: settingsHandler},
-		{Name: "model", Group: "Model", Description: "Select model (opens selector UI)", ArgumentHint: "<provider/model>", TakesArguments: true, Handler: modelHandler},
+		{Name: "model", Group: "Model", Description: "Configure active model, thinking levels, roles (vision/compaction/btw/workflows), and fallbacks", ArgumentHint: "[provider/model]", TakesArguments: true, Handler: modelHandler},
 		{Name: "tree", Group: "Session", Description: "Navigate session tree (switch branches)", Handler: treeHandler},
 		{Name: "thinking", Group: "Model", Description: "Set thinking level", ArgumentHint: "<level>", TakesArguments: true, Handler: thinkingHandler},
 		{Name: "scoped-models", Group: "Model", Description: "Enable/disable models for Ctrl+P cycling", Handler: scopedModelsHandler},
@@ -1039,7 +1041,12 @@ func modelHandler(sc *SlashContext) error {
 	}
 
 	if sc.Args == "" {
-		// Empty args: prefer the picker overlay if available.
+		// Empty args: prefer the unified OMP-style /model roles, thinking & fallbacks panel.
+		if sc.ShowModelsMenu != nil {
+			sc.ShowModelsMenu()
+			return nil
+		}
+		// Fallback to legacy picker overlay if available.
 		if sc.PickModel != nil && sc.SwitchModel != nil {
 			spec, ok := sc.PickModel("")
 			if !ok {

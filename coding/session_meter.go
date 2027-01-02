@@ -460,6 +460,9 @@ func (s *Session) maybeSteerTokenMeter(event agent.TurnEndEvent) {
 	if s == nil || event.Message.Assistant == nil || s.agent == nil {
 		return
 	}
+	// µPi: drop any stale queued token-meter so passive meters can never accumulate a steering
+	// backlog or wake up an assistant after a non-tool stop=stop turn.
+	s.agent.DropQueuedSteeringCustomType(TokenMeterMessageType)
 	if s.tokenBudgetStopped() || len(event.ToolResults) == 0 {
 		return
 	}
@@ -511,6 +514,7 @@ func (s *Session) maybeSteerTokenMeter(event agent.TurnEndEvent) {
 
 	interval := s.effectiveTokenMeterInterval()
 	if stats.AssistantMessages > 0 && interval > 0 && cap >= 0 &&
+		!s.agent.HasQueuedSteering() &&
 		shouldEmitTokenMeter(uint64(stats.AssistantMessages), uint64(interval), uint64(cap), stats.AssistantMessages%interval == 0, warnedThisTurn) {
 		line := formatTokenMeterLine(stats, cap, s.meterElapsed())
 		s.agent.Steer(newMeterCustomMessage(TokenMeterMessageType, line, false))

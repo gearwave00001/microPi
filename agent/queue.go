@@ -108,6 +108,30 @@ func (q *PendingMessageQueue) ClearUserMessages() []AgentMessage {
 	return cleared
 }
 
+// DropCustomType removes any queued custom message whose customType matches target,
+// keeping all other queued messages in order.
+// µPi: prevents passive token-meter messages from accumulating a steering backlog.
+func (q *PendingMessageQueue) DropCustomType(target string) int {
+	if target == "" {
+		return 0
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	kept := q.messages[:0]
+	dropped := 0
+	for _, msg := range q.messages {
+		if msg.Custom != nil {
+			if ct, _ := msg.Custom["customType"].(string); ct == target {
+				dropped++
+				continue
+			}
+		}
+		kept = append(kept, msg)
+	}
+	q.messages = kept
+	return dropped
+}
+
 // SetMode changes the drain mode.
 func (q *PendingMessageQueue) SetMode(mode QueueMode) {
 	q.mu.Lock()

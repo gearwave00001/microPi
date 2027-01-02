@@ -15,7 +15,10 @@ import (
 // The request takes the summarization auth and routing of compaction: a virtual model is routed first and its thinking level applies
 // (agent-session.ts:4307-4321). Its retries emit no summarization retry events, because Pi passes no retry callbacks.
 func (s *Session) SummarizeForBugReport(ctx context.Context, hint string) (string, error) {
-	model := s.Model()
+	model := s.resolveRoleModel(ctx, "compaction")
+	if model == nil {
+		model = s.Model()
+	}
 	if model == nil {
 		return "", errors.New("No model selected")
 	}

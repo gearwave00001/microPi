@@ -151,10 +151,26 @@ type summaryCacheEntry struct {
 
 const summaryCacheMax = 512
 
-var summaryCache = struct {
+type summaryCacheStore struct {
 	sync.Mutex
 	m map[string]*summaryCacheEntry
-}{m: map[string]*summaryCacheEntry{}}
+}
+
+func newSummaryCacheStore() *summaryCacheStore {
+	return &summaryCacheStore{m: map[string]*summaryCacheEntry{}}
+}
+
+var (
+	summaryCache     = newSummaryCacheStore()
+	summaryLiteCache = newSummaryCacheStore()
+)
+
+func summaryCacheStoreFor(skipTexts bool) *summaryCacheStore {
+	if skipTexts {
+		return summaryLiteCache
+	}
+	return summaryCache
+}
 
 // summarySample hashes the first and last 4 KiB before off, so a rewritten file that happens to be larger is not mistaken for an append.
 func summarySample(f *os.File, off int64) (uint64, bool) {
@@ -170,11 +186,11 @@ func summarySample(f *os.File, off int64) (uint64, bool) {
 	return h.Sum64(), true
 }
 
-// summaryCacheCatchUp returns a private copy of the cached fold and the offset to resume scanning from, or nil when nothing valid is cached.
-func summaryCacheCatchUp(f *os.File, path string, st os.FileInfo) (*summaryPartial, int64) {
-	summaryCache.Lock()
-	e := summaryCache.m[path]
-	summaryCache.Unlock()
+// catchUp returns a private copy of the cached fold and the offset to resume scanning from, or nil when nothing valid is cached.
+func (c *summaryCacheStore) catchUp(f *os.File, path string, st os.FileInfo) (*summaryPartial, int64) {
+	c.Lock()
+	e := c.m[path]
+	c.Unlock()
 	if e == nil || st.Size() < e.size {
 		return nil, 0
 	}
@@ -184,24 +200,32 @@ func summaryCacheCatchUp(f *os.File, path string, st os.FileInfo) (*summaryParti
 	if sum, ok := summarySample(f, e.off); !ok || sum != e.sample {
 		return nil, 0
 	}
-	p := e.p.fork()
-	return p, e.off
+	return e.p.fork(), e.off
 }
 
-func summaryCachePut(f *os.File, path string, st os.FileInfo, p *summaryPartial, off int64) {
+func (c *summaryCacheStore) put(f *os.File, path string, st os.FileInfo, p *summaryPartial, off int64) {
 	sum, ok := summarySample(f, off)
 	if !ok {
 		return
 	}
 	// One joined text keeps a single copy shared with the result; joining it with later texts equals the serial join.
-	if len(p.texts) > 1 {
+	if !p.skipTexts && len(p.texts) > 1 {
 		p.texts = []string{strings.Join(p.texts, " ")}
 	}
 	e := &summaryCacheEntry{size: st.Size(), mtime: st.ModTime().UnixNano(), off: off, sample: sum, p: *p.fork()}
-	summaryCache.Lock()
-	defer summaryCache.Unlock()
-	if _, ok := summaryCache.m[path]; !ok && len(summaryCache.m) >= summaryCacheMax {
-		clear(summaryCache.m)
+	c.Lock()
+	defer c.Unlock()
+	if _, ok := c.m[path]; !ok && len(c.m) >= summaryCacheMax {
+		clear(c.m)
 	}
-	summaryCache.m[path] = e
+	c.m[path] = e
+}
+
+// summaryCacheCatchUp returns a private copy of the cached fold and the offset to resume scanning from, or nil when nothing valid is cached.
+func summaryCacheCatchUp(f *os.File, path string, st os.FileInfo) (*summaryPartial, int64) {
+	return summaryCache.catchUp(f, path, st)
+}
+
+func summaryCachePut(f *os.File, path string, st os.FileInfo, p *summaryPartial, off int64) {
+	summaryCache.put(f, path, st, p, off)
 }

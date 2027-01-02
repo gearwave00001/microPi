@@ -1,7 +1,0 @@
-{
-  "package": "@pi-in-go/pigpen-acp",
-  "version": "0.2.4",
-  "tarball": "https://registry.npmjs.org/@pi-in-go/pigpen-acp/-/pigpen-acp-0.2.4.tgz",
-  "integrity": "sha512-aPbAFa9wwPWML73a1bo2EajSq+JY94CtsR5ugYaOazLoIkDHDHDRR9H1h9WANx04BtrWQo4Ax4BL41XxB7eyUg==",
-  "size": 268871
-}

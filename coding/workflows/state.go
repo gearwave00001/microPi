@@ -16,6 +16,7 @@ import (
 	"github.com/MichaelKinsy/PiG/ai"
 	"github.com/MichaelKinsy/PiG/coding"
 	"github.com/MichaelKinsy/PiG/coding/extension"
+	"github.com/MichaelKinsy/PiG/internal/codingagent/smt"
 )
 
 const workflowStatusKey = "micropi-workflow"
@@ -26,13 +27,29 @@ type Controller struct {
 	sess *coding.Session
 	pi   extension.API
 
-	mu             sync.Mutex
-	activeMode     string // "" | "grill" | "plan" | "architect" | "goal" | "teamwork" | "swarm" | "hydra" | "autoresearch"
-	grillTopic     string
-	hydraTopic     string
-	hydraPeers     int
-	architectPeers int
-	architectFast  bool
+	mu                 sync.Mutex
+	activeMode         string // "" | "grill" | "plan" | "formal-design" | "verify" | "goal" | "teamwork" | "swarm" | "hydra" | "autoresearch"
+	grillTopic         string
+	hydraTopic         string
+	hydraPeers         int
+	formalDesignPeers  int
+	formalDesignOrigin bool
+	formalGraph        *FormalDesignGraph
+	verify             *VerifyReport
+	smtMgr             *smt.Manager
+	z3DownloadDeclined bool
+
+	// Vibecode autonomous orchestration state (`formal/Vibecode.lean`, ADR-0002).
+	vibecodeMode               string // "off" | "suggest" | "auto" (session override)
+	vibecodeModeSet            bool
+	vibecodeIsSubagent         bool
+	vibecodeLastInjectedMode   string
+	vibecodeDispatchesThisTurn int
+	vibecodeDispatchesSession  int
+	vibecodeDeclinedThisTurn   bool
+	vibecodeWorkflowLease      *vibecodeModelLease
+	vibecodeCoordLease         *vibecodeModelLease
+	vibecodeStartingWorkflow   bool
 
 	plan     *coding.PlanSnapshot
 	goal     *goalState
@@ -50,12 +67,6 @@ type Controller struct {
 	swarmTickMu               sync.Mutex
 	teamworkToolsOnce         sync.Once
 	updateStepsDisabledByMode bool
-	pigMu                     sync.Mutex // serializes startPigWidget/stopPigWidget lifecycle
-	pigWidgetMu               sync.Mutex // serializes pigGen/disposed check + ui.SetWidget* calls
-	pigGen                    uint64
-	pigStop                   context.CancelFunc
-	pigDone                   chan struct{}
-	pigMeter                  *tokMeter
 	lastUI                    extension.UIContext
 	lastStatus                string
 	subscribers               map[int]func(coding.WorkflowSnapshot)
@@ -64,10 +75,11 @@ type Controller struct {
 }
 
 type goalState struct {
-	snap          coding.GoalSnapshot
-	startedAt     time.Time
-	initialCost   float64
-	initialTokens int
+	snap              coding.GoalSnapshot
+	startedAt         time.Time
+	initialCost       float64
+	initialTokens     int
+	vibeBlockerNudges int
 }
 
 type teamworkState struct {
@@ -89,9 +101,10 @@ var _ coding.WorkflowController = (*Controller)(nil)
 
 func newController(sess *coding.Session, pi extension.API) *Controller {
 	c := &Controller{
-		sess:        sess,
-		pi:          pi,
-		subscribers: make(map[int]func(coding.WorkflowSnapshot)),
+		sess:               sess,
+		pi:                 pi,
+		vibecodeIsSubagent: sess != nil && strings.TrimSpace(sess.HubAgentID()) != "",
+		subscribers:        make(map[int]func(coding.WorkflowSnapshot)),
 	}
 	c.loadArtifacts()
 	return c
@@ -240,6 +253,7 @@ func (c *Controller) loadArtifacts() {
 		if json.Unmarshal(raw, &sb) == nil {
 			sb.ArtifactPath = filepath.Join(dir, "swarm", "SWARM_BOARD.md")
 			// Do not auto-restart orphaned swarm schedulers on cold reload; keep board readable for /swarm status.
+			wasActive := sb.Active
 			sb.Active = false
 			synthMD := ""
 			if sb.SynthesisPath != "" {
@@ -252,10 +266,32 @@ func (c *Controller) loadArtifacts() {
 				time.Now().UTC(),
 				"interrupted: listener terminated or restarted before unit completed",
 			)
+			if wasActive {
+				// No subagent peers survive a cold restart; drop stale open claims so they don't wedge resumed sessions.
+				kept := make([]coding.BoardNote, 0, len(sb.BoardNotes))
+				for _, n := range sb.BoardNotes {
+					if strings.EqualFold(n.Kind, "claim") {
+						continue
+					}
+					kept = append(kept, n)
+				}
+				sb.BoardNotes = kept
+				reconciled = true
+			}
+			retiredPeers := make(map[string]smatRetiredPeer, len(sb.RetiredPeers))
+			for _, rp := range sb.RetiredPeers {
+				if rp.ID != "" {
+					retiredPeers[rp.ID] = rp
+				}
+			}
+			maxPeers := max(sb.MaxConcurrent, defaultSMATMaxActivePeers)
 			c.swarm = &swarmState{
 				board:             sb,
 				synthesisMarkdown: synthMD,
 				nextRetryAt:       make(map[string]time.Time),
+				maxPeers:          maxPeers,
+				activePeers:       make(map[string]smatPeerInfo),
+				retiredPeers:      retiredPeers,
 			}
 			if reconciled {
 				c.persistSwarmLocked()
@@ -281,6 +317,8 @@ func (c *Controller) loadArtifacts() {
 		}
 		c.autoresearch = st
 	}
+	c.loadFormalGraphFromDiskLocked(dir)
+	c.loadVerifyFromDiskLocked(dir)
 }
 
 // µPi: sync external edits made to plan.md on disk (e.g. during /grill-me) before persisting
@@ -420,8 +458,10 @@ func (c *Controller) deactivateOtherModes(keepMode string) {
 		c.stopGrill()
 	case "plan":
 		c.exitPlan()
-	case "architect":
-		c.exitArchitect()
+	case "formal-design":
+		c.exitFormalDesign()
+	case "verify":
+		c.stopVerify("")
 	case "goal":
 		c.stopGoal("")
 	case "teamwork":
@@ -437,14 +477,14 @@ func (c *Controller) deactivateOtherModes(keepMode string) {
 
 func modeDisablesUpdateSteps(mode string) bool {
 	switch mode {
-	case "plan", "architect", "goal", "teamwork", "swarm", "autoresearch":
+	case "plan", "formal-design", "verify", "goal", "teamwork", "swarm", "autoresearch":
 		return true
 	default:
 		return false
 	}
 }
 
-var modeGatedWorkflowTools = []string{"plan_update", "goal_update", "goal_complete", "team_task_list", "team_victory_audit", "swarm_dispatch", "swarm_status", "swarm_collect", "board_post", "board_read", "bash_chain", "init_experiment", "run_experiment", "log_experiment", "escalate", "update_notes"}
+var modeGatedWorkflowTools = []string{"plan_update", "spec_graph", "smt_check", "formal_clarify", "formal_discuss", "formal_roundtrip", "verify_roundtrip", "goal_update", "goal_complete", "team_task_list", "team_victory_audit", "swarm_dispatch", "swarm_status", "swarm_collect", "board_post", "board_read", "board_search", "board_edit", "board_delete", "bash_chain", "init_experiment", "run_experiment", "log_experiment", "escalate", "update_notes", "tournament_solve", "vibecode_dispatch", "team_recruit", "team_wake", "team_peers"}
 
 // syncActiveWorkflowTools enables only the workflow tools needed for the currently active mode.
 func (c *Controller) syncActiveWorkflowTools() {
@@ -453,13 +493,42 @@ func (c *Controller) syncActiveWorkflowTools() {
 	}
 	c.mu.Lock()
 	mode := c.activeMode
+	vibeMode := c.effectiveVibecodeModeLocked()
+	isSub := c.vibecodeIsSubagent
 	restoreSteps := c.updateStepsDisabledByMode
+	var expiredLease *vibecodeModelLease
+	if mode == "" && !c.vibecodeStartingWorkflow && c.vibecodeWorkflowLease != nil {
+		expiredLease = c.vibecodeWorkflowLease
+		c.vibecodeWorkflowLease = nil
+	}
 	c.mu.Unlock()
+	if expiredLease != nil {
+		c.releaseModelLease(expiredLease)
+	}
 
 	want := map[string]bool{}
+	if c.config().Tournament.Enabled && (mode == "" || mode == "goal" || mode == "swarm") {
+		want["tournament_solve"] = true
+	}
+	if vibeMode != "off" && !isSub {
+		want["vibecode_dispatch"] = true
+	}
 	switch mode {
-	case "plan", "architect":
+	case "plan":
 		want["plan_update"] = true
+	case "formal-design":
+		// µPi: formal-design tools are injected ONLY while /formal-design is active.
+		want["plan_update"] = true
+		want["spec_graph"] = true
+		want["smt_check"] = true
+		want["formal_clarify"] = true
+		want["formal_discuss"] = true
+		want["formal_roundtrip"] = true
+	case "verify":
+		// µPi: roundtrip verification tools are injected ONLY while /verify is active.
+		want["verify_roundtrip"] = true
+		want["spec_graph"] = true
+		want["smt_check"] = true
 	case "goal":
 		want["goal_update"] = true
 		want["goal_complete"] = true
@@ -469,12 +538,21 @@ func (c *Controller) syncActiveWorkflowTools() {
 		want["team_victory_audit"] = true
 		want["board_post"] = true
 		want["board_read"] = true
+		want["board_search"] = true
+		want["board_edit"] = true
+		want["board_delete"] = true
 	case "swarm":
 		want["swarm_dispatch"] = true
 		want["swarm_status"] = true
 		want["swarm_collect"] = true
+		want["team_recruit"] = true
+		want["team_wake"] = true
+		want["team_peers"] = true
 		want["board_post"] = true
 		want["board_read"] = true
+		want["board_search"] = true
+		want["board_edit"] = true
+		want["board_delete"] = true
 		want["bash_chain"] = true
 	case "autoresearch":
 		// Autoresearch experiment tools are active only while the mode is on
@@ -690,7 +768,7 @@ func formatStatusPill(s coding.WorkflowSnapshot) string {
 		default:
 			parts = append(parts, "plan (read-only)")
 		}
-	case "architect":
+	case "formal-design":
 		switch {
 		case s.Plan != nil && s.Plan.Executing:
 			done := 0
@@ -699,12 +777,14 @@ func formatStatusPill(s coding.WorkflowSnapshot) string {
 					done++
 				}
 			}
-			parts = append(parts, fmt.Sprintf("architect %d/%d", done, len(s.Plan.Steps)))
+			parts = append(parts, fmt.Sprintf("formal-design %d/%d", done, len(s.Plan.Steps)))
 		case s.Plan != nil && s.Plan.AwaitApprove:
-			parts = append(parts, "architect (awaiting approval)")
+			parts = append(parts, "formal-design (awaiting approval)")
 		default:
-			parts = append(parts, "architect (read-only)")
+			parts = append(parts, "formal-design (read-only)")
 		}
+	case "verify":
+		parts = append(parts, "verify (roundtrip)")
 	case "goal":
 		if s.Goal != nil {
 			parts = append(parts, "goal "+strings.TrimPrefix(formatGoalRound(s.Goal.Round, s.Goal.MaxRounds), "Round "))
@@ -873,28 +953,34 @@ func (c *Controller) Dispose() {
 		return
 	}
 	c.disposed = true
-	var stop, swarmStop, pigStop context.CancelFunc
-	var done, swarmDone, pigDone chan struct{}
+	var stop, swarmStop context.CancelFunc
+	var done, swarmDone chan struct{}
 	if c.teamwork != nil {
 		stop = c.teamwork.watchdogStop
 		done = c.teamwork.watchdogDone
 		c.teamwork.watchdogStop = nil
 	}
+	var swarmWasActive bool
 	if c.swarm != nil {
+		swarmWasActive = c.swarm.board.Active
 		swarmStop = c.swarm.schedStop
 		swarmDone = c.swarm.schedDone
 		c.swarm.schedStop = nil
 		c.swarm.board.Active = false
 	}
-	pigStop = c.pigStop
-	pigDone = c.pigDone
-	c.pigGen++
-	pigUI := c.lastUI
-	c.pigStop = nil
-	c.pigDone = nil
-	c.pigMeter = nil
+	wfLease := c.vibecodeWorkflowLease
+	coordLease := c.vibecodeCoordLease
+	c.vibecodeWorkflowLease = nil
+	c.vibecodeCoordLease = nil
 	sess := c.sess
 	c.mu.Unlock()
+
+	if wfLease != nil {
+		c.releaseModelLease(wfLease)
+	}
+	if coordLease != nil {
+		c.releaseModelLease(coordLease)
+	}
 
 	if stop != nil {
 		stop()
@@ -902,21 +988,13 @@ func (c *Controller) Dispose() {
 	if swarmStop != nil {
 		swarmStop()
 	}
-	if pigStop != nil {
-		pigStop()
-	}
-	for _, ch := range []chan struct{}{done, swarmDone, pigDone} {
+	for _, ch := range []chan struct{}{done, swarmDone} {
 		if ch != nil {
 			select {
 			case <-ch:
 			case <-time.After(2 * time.Second):
 			}
 		}
-	}
-	if isRealUI(pigUI) {
-		c.pigWidgetMu.Lock()
-		pigUI.SetWidget(pigWidgetKey, nil, &extension.ExtensionWidgetOptions{Placement: extension.WidgetPlacementAboveEditor})
-		c.pigWidgetMu.Unlock()
 	}
 
 	// Reconcile and persist orphaned workflow states after background loops have drained.
@@ -955,11 +1033,19 @@ func (c *Controller) Dispose() {
 	c.teamworkOrchIDs = nil
 	if c.swarm != nil {
 		c.swarm.board.Active = false
+		if len(c.swarm.activePeers) > 0 {
+			activePeerIDs := make([]string, 0, len(c.swarm.activePeers))
+			for id := range c.swarm.activePeers {
+				activePeerIDs = append(activePeerIDs, id)
+			}
+			c.releaseBoardClaimsByAuthorLocked(activePeerIDs...)
+			c.swarm.activePeers = make(map[string]smatPeerInfo)
+		}
 		if reconcileInterruptedSwarmUnits(
 			&c.swarm.board,
 			time.Now().UTC(),
 			"interrupted: session disposed before unit completed",
-		) || swarmStop != nil {
+		) || swarmStop != nil || swarmWasActive {
 			c.persistSwarmLocked()
 		}
 	}

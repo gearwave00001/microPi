@@ -428,48 +428,60 @@ func (c *Controller) makeTeamVictoryAuditTool() extension.ToolDefinition {
 
 			origPath := filepath.Join(runDir, "ORIGINAL_REQUEST.md")
 			gatePath := filepath.Join(runDir, "GATE_STATUS.md")
+			ledgerPath := filepath.Join(runDir, "AUDIT_LEDGER.json")
 			origText, _ := os.ReadFile(origPath)
 			gateText, _ := os.ReadFile(gatePath)
+			ledger := loadAuditLedger(ledgerPath, "teamwork")
+			planRubric := c.loadSessionPlanRubric()
+			_, diffHash, _ := c.captureWorkspaceDiff(ctx, "")
 
 			var prompt strings.Builder
-			prompt.WriteString("Perform an independent adversarial Victory Audit before this /teamwork run is reported complete.\n")
-			prompt.WriteString("Assume the Orchestrator may have missed an edge case, left something half-wired, or narrowed scope until you verify it directly.\n\n")
+			prompt.WriteString("Perform an independent scoped Victory Audit before this /teamwork run is reported complete.\n")
+			prompt.WriteString("Verify the delivered work against the frozen scope and real build/test results.\n\n")
 			fmt.Fprintf(&prompt, "Original Objective (immutable): %s\n", origObjective)
 			if len(origText) > 0 {
 				fmt.Fprintf(&prompt, "\nORIGINAL_REQUEST.md (%s):\n%s\n", origPath, capAuditPromptSnippet(origText))
 			}
+			prompt.WriteString("\n")
+			prompt.WriteString(formatAuditContinuitySection(ledger, planRubric))
 			if len(gateText) > 0 {
 				fmt.Fprintf(&prompt, "\nGATE_STATUS.md (%s):\n%s\n", gatePath, capAuditPromptSnippet(gateText))
 			}
 			if boardCtx := formatBoardNotesContext(boardNotes, 20); boardCtx != "" {
 				fmt.Fprintf(&prompt, "\nShared Agent Board Notes:\n%s\n", boardCtx)
 			}
-			fmt.Fprintf(&prompt, "\nOrchestrator completion claim:\n%s\n", strings.TrimSpace(input.Summary))
+			fmt.Fprintf(&prompt, "\nOrchestrator completion claim (informational summary — audit against the Frozen Contract / ORIGINAL_REQUEST.md):\n%s\n", strings.TrimSpace(input.Summary))
 			if len(input.VerifyCommands) > 0 {
 				prompt.WriteString("\nIndependently re-run these verification commands:\n")
 				for _, cmd := range input.VerifyCommands {
 					fmt.Fprintf(&prompt, "- %s\n", cmd)
 				}
 			}
+			if c.config().RetraceAuditEnabled() && c.sess != nil {
+				if retraceSummary := runRetraceBlindDiffSummary(ctx, mgr, c.sess.CWD()); retraceSummary != "" {
+					fmt.Fprintf(&prompt, "\nRETRACE Blind Backward Diff Reconstruction (produced without seeing the original objective — reconcile against the true objective to catch confirmation bias or hidden drift):\n%s\n", retraceSummary)
+				}
+			}
 			prompt.WriteString(`
 Audit phases:
-- Phase A (Scope & Completeness): Compare every deliverable against ORIGINAL_REQUEST.md and the immutable Original Objective. Reject if any requested part was dropped or deferred.
-- Phase B (Integrity & Hygiene): Run git status / git diff; verify zero unintended edits, no weakened/fake tests, no untracked clutter.
+- Phase A (Scope & Completeness): Compare delivered work against ORIGINAL_REQUEST.md and the frozen rubric (respecting explicit Out of Scope exclusions).
+- Phase B (Integrity & Hygiene): Run git status / git diff; verify no weakened/fake tests or untracked clutter.
 - Phase C (Independent Re-Verification): Independently run the build/test checks and confirm they pass.
-Finish by calling the verdict tool: decision "pass" only when victory is confirmed, otherwise "fail" with every blocking finding in the summary.`)
+Finish by calling the verdict tool: decision "pass" (with optional hardening notes in advisory_findings) when victory is confirmed, otherwise "fail" with clause-traced blocking_findings.`)
 
 			res, err := mgr.InvokeAndWait(ctx, subagents.InvokeSpec{
 				TypeName:      "auditor",
-				Role:          "Victory Auditor",
-				Prompt:        prompt.String(),
-				ThinkingLevel: "high",
-				OneShot:       true,
-				SilentParent:  true,
+				Role:         "Victory Auditor",
+				Prompt:       prompt.String(),
+				OneShot:      true,
+				SilentParent: true,
 				Verdict:       true,
 			})
 			if err != nil {
 				return extension.AgentToolResult{}, fmt.Errorf("victory auditor failed: %w", err)
 			}
+			recordAuditRound(ledger, res.ID, diffHash, res.Verdict)
+			saveAuditLedger(ledgerPath, ledger)
 
 			confirmed := res.Verdict.Passed()
 			verdictText := "none recorded"
@@ -508,8 +520,15 @@ Finish by calling the verdict tool: decision "pass" only when victory is confirm
 					c.teamwork.snap.OrchestratorID = ""
 					c.persistTeamworkLocked()
 				}
+				verifyStarted := false
+				verifyObj := ""
 				if c.activeMode == "teamwork" && c.teamwork == twPtr {
-					c.activeMode = ""
+					if started, obj := c.triggerPostFormalVerifyLocked(); started {
+						verifyStarted = true
+						verifyObj = obj
+					} else {
+						c.activeMode = ""
+					}
 				}
 				c.mu.Unlock()
 				if orchID != "" {
@@ -517,6 +536,9 @@ Finish by calling the verdict tool: decision "pass" only when victory is confirm
 				}
 				c.syncActiveWorkflowTools()
 				c.notify()
+				if verifyStarted {
+					c.sendPostFormalVerifyFollowUp(verifyObj)
+				}
 				status = "VICTORY CONFIRMED — /teamwork concluded cleanly; you may now deliver the final summary to the user."
 			}
 			return textResult(fmt.Sprintf("Victory Audit (%s): %s\nReport: %s\n\n%s", res.ID, status, auditPath, res.VerdictExplanation()), details), nil

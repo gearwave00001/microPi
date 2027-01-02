@@ -91,8 +91,13 @@ func (c *Controller) approvePlan(ctx context.Context, mode string) error {
 		c.mu.Unlock()
 		return errors.New("no plan has been drafted yet; run /plan <task> first")
 	}
+	if err := c.validateFormalDesignApprovalLocked(c.hasUILocked()); err != nil {
+		c.mu.Unlock()
+		return err
+	}
 	planTitle := c.plan.Title
 	planPath := c.plan.ArtifactPath
+	fromFormal := c.activeMode == "formal-design"
 	steps := append([]coding.PlanStepSnapshot(nil), c.plan.Steps...)
 	c.plan.Active = false
 	c.plan.AwaitApprove = false
@@ -115,6 +120,11 @@ func (c *Controller) approvePlan(ctx context.Context, mode string) error {
 			obj = "Execute approved plan (" + planPath + ")"
 		}
 		c.startGoalWithCriteria(obj, criteria, nil)
+		if fromFormal {
+			c.mu.Lock()
+			c.formalDesignOrigin = true
+			c.mu.Unlock()
+		}
 		if c.pi != nil {
 			c.pi.SendUserMessage(fmt.Sprintf("Plan approved. Execute the plan autonomously under /goal mode. Plan artifact: %s\n\n%s", planPath, formatPlanSteps(steps)), &extension.SendUserMessageOptions{DeliverAs: extension.DeliverAsFollowUp})
 		}
@@ -128,7 +138,13 @@ func (c *Controller) approvePlan(ctx context.Context, mode string) error {
 		if obj == "" {
 			obj = "Execute approved plan (" + planPath + ")"
 		}
-		return c.startTeamwork(ctx, obj, steps, planPath)
+		err := c.startTeamwork(ctx, obj, steps, planPath)
+		if err == nil && fromFormal {
+			c.mu.Lock()
+			c.formalDesignOrigin = true
+			c.mu.Unlock()
+		}
+		return err
 
 	case "swarm":
 		c.plan.Executing = false
@@ -139,6 +155,11 @@ func (c *Controller) approvePlan(ctx context.Context, mode string) error {
 			obj = "Execute approved plan (" + planPath + ")"
 		}
 		c.startSwarm(obj)
+		if fromFormal {
+			c.mu.Lock()
+			c.formalDesignOrigin = true
+			c.mu.Unlock()
+		}
 		if c.pi != nil {
 			c.pi.SendUserMessage(fmt.Sprintf("Plan approved. Execute the plan in parallel under /swarm mode using swarm_dispatch, then synthesize with swarm_collect. Plan artifact: %s\n\n%s", planPath, formatPlanSteps(steps)), &extension.SendUserMessageOptions{DeliverAs: extension.DeliverAsFollowUp})
 		}
@@ -147,6 +168,7 @@ func (c *Controller) approvePlan(ctx context.Context, mode string) error {
 	default: // "execute"
 		c.plan.Executing = true
 		c.activeMode = "plan"
+		c.formalDesignOrigin = fromFormal
 		c.persistPlanLocked()
 		c.mu.Unlock()
 		c.syncActiveWorkflowTools()
@@ -173,7 +195,7 @@ func formatPlanSteps(steps []coding.PlanStepSnapshot) string {
 func (c *Controller) isPlanReadOnly() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return (c.activeMode == "plan" || c.activeMode == "architect") && c.plan != nil && c.plan.Active && !c.plan.Executing
+	return (c.activeMode == "plan" || c.activeMode == "formal-design") && c.plan != nil && c.plan.Active && !c.plan.Executing
 }
 
 func (c *Controller) planContextMessage() string {
@@ -200,44 +222,8 @@ func (c *Controller) planContextMessage() string {
 }
 
 // parseReadOnlyBashInput folds command and tty keys with strings.EqualFold to align with
-// Go encoding/json Unicode case folding, failing closed on duplicate, missing, or ill-typed keys.
 func parseReadOnlyBashInput(input map[string]any) (cmd string, tty bool, errReason string) {
-	var (
-		cmdCount int
-		ttyCount int
-	)
-	for k, v := range input {
-		trimmed := strings.TrimSpace(k)
-		switch {
-		case strings.EqualFold(trimmed, "command"):
-			cmdCount++
-			s, ok := v.(string)
-			if !ok {
-				return "", false, "bash command must be a string"
-			}
-			cmd = s
-		case strings.EqualFold(trimmed, "tty"):
-			ttyCount++
-			if v == nil {
-				continue
-			}
-			b, ok := v.(bool)
-			if !ok {
-				return "", false, "bash tty must be a boolean"
-			}
-			tty = b
-		}
-	}
-	if cmdCount > 1 {
-		return "", false, "duplicate bash command keys"
-	}
-	if ttyCount > 1 {
-		return "", false, "duplicate bash tty keys"
-	}
-	if cmdCount == 0 {
-		return "", false, "missing bash command"
-	}
-	return cmd, tty, ""
+	return subagents.ParseReadOnlyBashInput(input)
 }
 
 func (c *Controller) checkPlanToolCall(toolName string, input map[string]any) (block bool, reason string) {
@@ -457,8 +443,14 @@ func (c *Controller) checkPlanToolCall(toolName string, input map[string]any) (b
 
 func (c *Controller) onPlanAgentSettled(ctx context.Context) {
 	c.mu.Lock()
-	shouldPrompt := (c.activeMode == "plan" || c.activeMode == "architect") && c.plan != nil && c.plan.Active && !c.plan.Executing && !c.plan.AwaitApprove &&
+	shouldPrompt := (c.activeMode == "plan" || c.activeMode == "formal-design") && c.plan != nil && c.plan.Active && !c.plan.Executing && !c.plan.AwaitApprove &&
 		(len(c.plan.Steps) > 0 || strings.TrimSpace(c.plan.Markdown) != "")
+	if shouldPrompt && c.activeMode == "formal-design" {
+		// µPi: never offer approval for /formal-design until all SMT and roundtrip gates pass.
+		if c.validateFormalDesignApprovalLocked(c.hasUILocked()) != nil {
+			shouldPrompt = false
+		}
+	}
 	title := ""
 	stepCount := 0
 	if shouldPrompt {
@@ -604,6 +596,8 @@ func planUpdateTool(pi extension.API) extension.ToolDefinition {
 				}
 			}
 			modeCleared := false
+			verifyStarted := false
+			verifyObjective := ""
 			if ctrl.plan.Executing && len(ctrl.plan.Steps) > 0 {
 				allDone := true
 				for _, st := range ctrl.plan.Steps {
@@ -614,7 +608,11 @@ func planUpdateTool(pi extension.API) extension.ToolDefinition {
 				}
 				if allDone {
 					ctrl.plan.Executing = false
-					if ctrl.activeMode == "plan" || ctrl.activeMode == "architect" {
+					if started, obj := ctrl.triggerPostFormalVerifyLocked(); started {
+						verifyStarted = true
+						verifyObjective = obj
+						modeCleared = true
+					} else if ctrl.activeMode == "plan" || ctrl.activeMode == "formal-design" {
 						ctrl.activeMode = ""
 						modeCleared = true
 					}
@@ -627,6 +625,9 @@ func planUpdateTool(pi extension.API) extension.ToolDefinition {
 				ctrl.syncActiveWorkflowTools()
 			}
 			ctrl.notify()
+			if verifyStarted {
+				ctrl.sendPostFormalVerifyFollowUp(verifyObjective)
+			}
 
 			return textResult(fmt.Sprintf("Updated plan artifact (%s): %d steps.\n%s", snap.ArtifactPath, len(snap.Steps), formatPlanSteps(snap.Steps)), snap), nil
 		},
