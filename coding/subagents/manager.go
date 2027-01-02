@@ -156,11 +156,12 @@ type subagentInstance struct {
 	migrating            bool
 	closed               bool
 	killed               bool
-	gateLease            *Lease // held only during a turn when the capacity gate is on
-	gateRoute            string // route name for gate re-acquisition on idle wakes
-	suppressParentNotify bool // µPi: C0 — skip parent reports & hub notifications on user pause/stop
-	inFlightTools        int  // µPi: #96 active tool executions; 0 means safe to interrupt model generation
-	steerInterrupted     bool // µPi: #96 true when deliver() aborted active generation to steer immediately
+	gateLease            *Lease        // held only during a turn when the capacity gate is on
+	gateRoute            string        // route name for gate re-acquisition on idle wakes
+	heartbeatStop        chan struct{} // stops the lease-heartbeat goroutine for the current turn
+	suppressParentNotify bool          // µPi: C0 — skip parent reports & hub notifications on user pause/stop
+	inFlightTools        int           // µPi: #96 active tool executions; 0 means safe to interrupt model generation
+	steerInterrupted     bool          // µPi: #96 true when deliver() aborted active generation to steer immediately
 	transcript           []jobs.TranscriptEntry
 	lastOutput           string
 	lastErr              string
@@ -512,6 +513,49 @@ func (m *Manager) ensureLedger() *Ledger {
 	return l
 }
 
+// startLeaseHeartbeat refreshes the ledger run's liveness stamp while a
+// gated turn runs, so a crashed owner's lease can be reaped as stale
+// instead of holding a hard-capped route forever. Restarts any previous
+// heartbeat (idle-wake re-acquires get a new run row).
+func (m *Manager) startLeaseHeartbeat(inst *subagentInstance, runID string) {
+	if runID == "" {
+		return
+	}
+	stop := make(chan struct{})
+	inst.mu.Lock()
+	if inst.heartbeatStop != nil {
+		close(inst.heartbeatStop)
+	}
+	inst.heartbeatStop = stop
+	inst.mu.Unlock()
+	if l := m.ensureLedger(); l != nil {
+		_ = l.HeartbeatRun(runID) // stamp now; the ticker only proves liveness from here
+	}
+	go func() {
+		ticker := time.NewTicker(leaseHeartbeatInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-ticker.C:
+				if l := m.ensureLedger(); l != nil {
+					_ = l.HeartbeatRun(runID)
+				}
+			}
+		}
+	}()
+}
+
+func (m *Manager) stopLeaseHeartbeat(inst *subagentInstance) {
+	inst.mu.Lock()
+	if inst.heartbeatStop != nil {
+		close(inst.heartbeatStop)
+		inst.heartbeatStop = nil
+	}
+	inst.mu.Unlock()
+}
+
 // recordDispatch persists batch/task/run/lease rows for a gated launch.
 // Called at registration, before the first turn starts. In shared mode
 // the rows were created transactionally at acquire time; only link and
@@ -525,6 +569,7 @@ func (m *Manager) recordDispatch(inst *subagentInstance, batchID string, lease *
 		_ = l.LinkRun(lease.RunID, inst.id, inst.transcriptPath)
 		_ = l.MarkRunState(lease.RunID, "running")
 		_ = l.SetTaskState(lease.TaskID, "running")
+		m.startLeaseHeartbeat(inst, lease.RunID)
 		return
 	}
 	taskID := "task-" + inst.id
@@ -533,11 +578,28 @@ func (m *Manager) recordDispatch(inst *subagentInstance, batchID string, lease *
 	_ = l.RecordTask(taskID, batchID, inst.typeName, lease.RouteName, "running", 0)
 	_ = l.RecordRun(runID, taskID, 1, inst.id, inst.transcriptPath, "running")
 	_ = l.RecordLease(lease.ID, runID, lease.RouteName)
+	m.startLeaseHeartbeat(inst, runID)
+}
+
+// releaseWakeLease drops a gate lease acquired by tryGateWake when the
+// turn never started (slot wait cancelled). Without this the lease and
+// its heartbeat live forever: the run never reaches a turn end.
+func (m *Manager) releaseWakeLease(inst *subagentInstance) {
+	inst.mu.Lock()
+	lease := inst.gateLease
+	inst.gateLease = nil
+	inst.mu.Unlock()
+	if lease == nil || m.gate == nil {
+		return
+	}
+	m.gate.Release(lease.ID, "wake_cancelled")
+	m.recordTurnEnd(inst, lease, "wake_cancelled")
 }
 
 // recordTurnEnd persists a terminal event and releases the ledger lease
 // for a gated turn. turnErr empty means completed.
 func (m *Manager) recordTurnEnd(inst *subagentInstance, lease *Lease, turnErr string) {
+	m.stopLeaseHeartbeat(inst)
 	l := m.ensureLedger()
 	if l == nil || lease == nil {
 		return
@@ -627,7 +689,13 @@ func (m *Manager) dispatchQueued(ctx context.Context) []InvokeResult {
 	}()
 
 	m.mu.Lock()
-	if len(m.queued) == 0 || !m.queued[0].Wave {
+	if len(m.queued) == 0 {
+		// Queue was purged (KillAll/CancelQueued) between the two
+		// lock acquisitions above.
+		m.mu.Unlock()
+		return nil
+	}
+	if !m.queued[0].Wave {
 		entry := m.queued[0]
 		m.queued = m.queued[1:]
 		m.mu.Unlock()
@@ -639,13 +707,15 @@ func (m *Manager) dispatchQueued(ctx context.Context) []InvokeResult {
 				_ = l.SetTaskState(entry.ID, "running")
 			}
 			return []InvokeResult{res}
-		} else {
+		} else if errors.Is(err, ErrNoCapacity) {
 			// Capacity vanished between check and launch: requeue at head.
 			m.mu.Lock()
 			m.queued = append([]queuedTask{entry}, m.queued...)
 			m.mu.Unlock()
-			return nil
 		}
+		// Any other error is permanent (bad role, unresolvable model):
+		// drop the task instead of poisoning the head of the FIFO.
+		return nil
 	}
 	// Wave head: reserve all leases for the group, then launch.
 	m.mu.Unlock()
@@ -694,8 +764,21 @@ func (m *Manager) dispatchWaveGroup(ctx context.Context, batchID string) []Invok
 		spec.gateLease = h.lease
 		if res, err := m.Invoke(ctx, spec); err != nil {
 			m.gate.Release(h.lease.ID, "setup_failed")
+			// Unlaunched remainder stays queued: the group was
+			// already removed above, so dropping it here loses
+			// work silently. Requeue in original order.
+			requeue := make([]queuedTask, 0, len(held)-idx)
+			if errors.Is(err, ErrNoCapacity) {
+				requeue = append(requeue, h.entry)
+			}
 			for _, remaining := range held[idx+1:] {
 				m.gate.Release(remaining.lease.ID, "setup_failed")
+				requeue = append(requeue, remaining.entry)
+			}
+			if len(requeue) > 0 {
+				m.mu.Lock()
+				m.queued = append(requeue, m.queued...)
+				m.mu.Unlock()
 			}
 			break
 		} else {
@@ -866,11 +949,21 @@ func (m *Manager) executeWaveGated(ctx context.Context, batchID string, prepared
 		}
 		if err != nil {
 			// Release leases for specs that never launched; launched
-			// instances own their leases now.
+			// instances own their leases now. Requeue the remainder
+			// instead of dropping it.
+			var queued []queuedOutcome
+			if errors.Is(err, ErrNoCapacity) {
+				target, _ := m.queuedTarget(cfg, h.spec)
+				qid := m.enqueueQueued(cfg, batchID, h.spec, h.spec.ParentID, h.spec.Depth-1, true)
+				queued = append(queued, queuedOutcome{ID: qid, BatchID: batchID, TypeName: h.spec.TypeName, Host: target, Status: "queued"})
+			}
 			for _, remaining := range held[idx+1:] {
 				m.gate.Release(remaining.lease.ID, "setup_failed")
+				target, _ := m.queuedTarget(cfg, remaining.spec)
+				qid := m.enqueueQueued(cfg, batchID, remaining.spec, remaining.spec.ParentID, remaining.spec.Depth-1, true)
+				queued = append(queued, queuedOutcome{ID: qid, BatchID: batchID, TypeName: remaining.spec.TypeName, Host: target, Status: "queued"})
 			}
-			return m.partialInvokeResult(launched, nil, batchID, err)
+			return m.partialInvokeResult(launched, queued, batchID, err)
 		}
 		launched = append(launched, res)
 	}
@@ -2959,6 +3052,10 @@ func (inst *subagentInstance) runLoop(ctx context.Context, initialPrompt string,
 	runPrompt := func(promptText string, notifyOnFinish bool, acquireSlot bool) bool {
 		if acquireSlot {
 			if err := inst.mgr.acquireTurnSlot(ctx, inst); err != nil {
+				// tryGateWake already acquired a gate lease and
+				// started its heartbeat; a cancelled slot wait must
+				// release both or the slot leaks forever.
+				inst.mgr.releaseWakeLease(inst)
 				return false
 			}
 		} else {
@@ -3177,6 +3274,12 @@ func (inst *subagentInstance) tryGateWake(msg jobs.HubMessage) bool {
 		inst.mu.Lock()
 		inst.gateLease = lease
 		inst.mu.Unlock()
+		// Shared-mode re-acquires create a fresh run row at acquire
+		// time; mark it running and heartbeat it like a first dispatch,
+		// or it sits 'pending' and looks dead to the stale reaper.
+		if lease.RunID != "" {
+			inst.mgr.recordDispatch(inst, "", lease)
+		}
 		return true
 	}
 	if errors.Is(err, ErrNoCapacity) {

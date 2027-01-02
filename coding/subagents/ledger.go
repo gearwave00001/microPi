@@ -123,6 +123,105 @@ func (l *Ledger) Path() string { return l.path }
 
 func nowRFC3339() string { return time.Now().UTC().Format(time.RFC3339Nano) }
 
+func parseRFC3339(s string) (time.Time, bool) {
+	t, err := time.Parse(time.RFC3339Nano, s)
+	return t, err == nil
+}
+
+const (
+	// leaseHeartbeatInterval is how often a live gated turn refreshes
+	// runs.last_heartbeat. leaseStaleAfter must stay well above it: a
+	// lease whose heartbeat (or, when never stamped, its acquired_at)
+	// is older than this belongs to a dead owner and is reaped.
+	leaseHeartbeatInterval = 20 * time.Second
+	leaseStaleAfter        = 90 * time.Second
+)
+
+var terminalRunStates = map[string]bool{
+	"completed": true, "failed": true, "cancelled": true, "unknown": true,
+}
+
+// reapStaleTx releases held leases that can never legitimately be held
+// again: leases on terminal runs, and leases on pending/running runs
+// whose owner stopped heartbeating (process crash between acquire and
+// turn end). Stale runs are marked 'unknown' so the reap is visible in
+// the ledger instead of silently vanishing. Timestamps are parsed in
+// Go: RFC3339Nano strings do not order lexicographically.
+// execQuerier is satisfied by both *sql.Tx and *sql.Conn, so reapStaleTx
+// can run inside either a deferred or an immediate transaction.
+type execQuerier interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+}
+
+// beginImmediate opens a dedicated connection and starts a BEGIN
+// IMMEDIATE transaction, taking the write lock up front. A deferred
+// BEGIN takes no lock until the first write, so two roots could both
+// read "room remains" and then both insert, overshooting the cap.
+func (l *Ledger) beginImmediate(ctx context.Context) (*sql.Conn, error) {
+	conn, err := l.db.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+func reapStaleTx(q execQuerier, ctx context.Context, now time.Time, cutoff time.Time) (int, error) {
+	rows, err := q.QueryContext(ctx, `SELECT l.id, l.run_id, l.acquired_at, r.state, r.last_heartbeat
+		FROM leases l JOIN runs r ON r.id = l.run_id WHERE l.released_at = ''`)
+	if err != nil {
+		return 0, err
+	}
+	type held struct{ id, runID, acquiredAt, state, heartbeat string }
+	var heldLeases []held
+	for rows.Next() {
+		var h held
+		if err := rows.Scan(&h.id, &h.runID, &h.acquiredAt, &h.state, &h.heartbeat); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		heldLeases = append(heldLeases, h)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	nowStr := now.UTC().Format(time.RFC3339Nano)
+	reaped := 0
+	for _, h := range heldLeases {
+		reason := ""
+		switch {
+		case terminalRunStates[h.state]:
+			reason = "run_terminal"
+		case h.state == "pending" || h.state == "running":
+			if hb, ok := parseRFC3339(h.heartbeat); ok && hb.Before(cutoff) {
+				reason = "stale_heartbeat"
+			} else if !ok || h.heartbeat == "" {
+				if acq, ok := parseRFC3339(h.acquiredAt); ok && acq.Before(cutoff) {
+					reason = "stale_heartbeat"
+				}
+			}
+		}
+		if reason == "" {
+			continue
+		}
+		if reason == "stale_heartbeat" {
+			if _, err := q.ExecContext(ctx, `UPDATE runs SET state = 'unknown', ended_at = ? WHERE id = ? AND state IN ('pending','running')`, nowStr, h.runID); err != nil {
+				return reaped, err
+			}
+		}
+		if _, err := q.ExecContext(ctx, `UPDATE leases SET released_at = ?, release_reason = ? WHERE id = ? AND released_at = ''`, nowStr, reason, h.id); err != nil {
+			return reaped, err
+		}
+		reaped++
+	}
+	return reaped, nil
+}
+
 // RecordBatch inserts a batch row (idempotent on id).
 func (l *Ledger) RecordBatch(id, submitter string, wave bool) error {
 	w := 0
@@ -163,23 +262,31 @@ func (l *Ledger) RecordRun(id, taskID string, attempt int, subagentID, sessionPa
 // queues instead of falling back. This is the shared authority for
 // multi-main hosts: two roots can never both take the last slot.
 func (l *Ledger) TryAcquireLease(leaseID, runID, taskID, batchID, role, route string, cap, globalMax, leadCap int) (bool, error) {
-	tx, err := l.db.Begin()
+	ctx := context.Background()
+	conn, err := l.beginImmediate(ctx)
 	if err != nil {
 		return false, err
 	}
-	defer tx.Rollback()
-	now := nowRFC3339()
-	// Reap leases left behind by a crash between turn end and release:
-	// a lease on a terminal run can never be legitimately held again.
-	if _, err := tx.Exec(`UPDATE leases SET released_at = ?, release_reason = 'run_terminal'
-		WHERE released_at = '' AND run_id IN (SELECT id FROM runs WHERE state IN ('completed','failed','cancelled','unknown'))`, now); err != nil {
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		}
+		_ = conn.Close()
+	}()
+	nowTime := time.Now().UTC()
+	now := nowTime.Format(time.RFC3339Nano)
+	// Reap leases left behind by a crash: terminal runs, and runs whose
+	// owner stopped heartbeating. Without this, a crashed session holds
+	// its hard-capped route slot forever.
+	if _, err := reapStaleTx(conn, ctx, nowTime, nowTime.Add(-leaseStaleAfter)); err != nil {
 		return false, err
 	}
 	var routeActive, totalActive int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM leases WHERE released_at = '' AND route = ?`, route).Scan(&routeActive); err != nil {
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM leases WHERE released_at = '' AND route = ?`, route).Scan(&routeActive); err != nil {
 		return false, err
 	}
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM leases WHERE released_at = ''`).Scan(&totalActive); err != nil {
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM leases WHERE released_at = ''`).Scan(&totalActive); err != nil {
 		return false, err
 	}
 	if routeActive >= cap {
@@ -191,23 +298,56 @@ func (l *Ledger) TryAcquireLease(leaseID, runID, taskID, batchID, role, route st
 	if globalMax > 0 && totalActive >= globalMax {
 		return false, nil
 	}
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO batches(id, submitter, wave, created_at) VALUES(?, '', 0, ?)`, batchID, now); err != nil {
+	if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO batches(id, submitter, wave, created_at) VALUES(?, '', 0, ?)`, batchID, now); err != nil {
 		return false, err
 	}
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO tasks(id, batch_id, role, route, state, queue_pos, created_at, updated_at) VALUES(?, ?, ?, ?, 'pending', 0, ?, ?)`, taskID, batchID, role, route, now, now); err != nil {
+	if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO tasks(id, batch_id, role, route, state, queue_pos, created_at, updated_at) VALUES(?, ?, ?, ?, 'pending', 0, ?, ?)`, taskID, batchID, role, route, now, now); err != nil {
 		return false, err
 	}
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO runs(id, task_id, attempt, subagent_id, session_path, state) VALUES(?, ?, 1, '', '', 'pending')`, runID, taskID); err != nil {
+	if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO runs(id, task_id, attempt, subagent_id, session_path, state) VALUES(?, ?, 1, '', '', 'pending')`, runID, taskID); err != nil {
 		return false, err
 	}
-	if _, err := tx.Exec(`INSERT INTO leases(id, run_id, route, acquired_at) VALUES(?, ?, ?, ?)`, leaseID, runID, route, now); err != nil {
+	if _, err := conn.ExecContext(ctx, `INSERT INTO leases(id, run_id, route, acquired_at) VALUES(?, ?, ?, ?)`, leaseID, runID, route, now); err != nil {
 		return false, err
 	}
-	return true, tx.Commit()
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return false, err
+	}
+	committed = true
+	return true, nil
+}
+
+// ReapStale releases leases whose run terminated or whose owner stopped
+// heartbeating, and returns how many were reaped. Safe to call on any
+// read path: counts after a reap are the true occupancy.
+func (l *Ledger) ReapStale() (int, error) {
+	ctx := context.Background()
+	conn, err := l.beginImmediate(ctx)
+	if err != nil {
+		return 0, err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = conn.ExecContext(ctx, "ROLLBACK")
+		}
+		_ = conn.Close()
+	}()
+	now := time.Now().UTC()
+	n, err := reapStaleTx(conn, ctx, now, now.Add(-leaseStaleAfter))
+	if err != nil {
+		return 0, err
+	}
+	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
+		return 0, err
+	}
+	committed = true
+	return n, nil
 }
 
 // ActiveLeases counts held (unreleased) leases on one route across all roots.
 func (l *Ledger) ActiveLeases(route string) (int, error) {
+	_, _ = l.ReapStale() // best-effort: hosts must not render dead leases as load
 	var n int
 	err := l.db.QueryRow(`SELECT COUNT(*) FROM leases WHERE released_at = '' AND route = ?`, route).Scan(&n)
 	return n, err
@@ -215,6 +355,7 @@ func (l *Ledger) ActiveLeases(route string) (int, error) {
 
 // ActiveLeasesAll returns held-lease counts per route across all roots.
 func (l *Ledger) ActiveLeasesAll() (map[string]int, error) {
+	_, _ = l.ReapStale()
 	rows, err := l.db.Query(`SELECT route, COUNT(*) FROM leases WHERE released_at = '' GROUP BY route`)
 	if err != nil {
 		return nil, err
@@ -266,11 +407,21 @@ func (l *Ledger) RecordEvent(eventKey, runID, kind, payload string) error {
 	return err
 }
 
+// HeartbeatRun refreshes a live run's liveness stamp. Terminal runs are
+// never re-stamped: a heartbeat after termination must not resurrect it.
+func (l *Ledger) HeartbeatRun(runID string) error {
+	_, err := l.db.Exec(`UPDATE runs SET last_heartbeat = ? WHERE id = ? AND state NOT IN ('completed','failed','cancelled','unknown')`,
+		nowRFC3339(), runID)
+	return err
+}
+
 // MarkRunState transitions a run's state (e.g. pending -> running -> completed).
+// Non-terminal transitions also stamp the heartbeat, so a run that has
+// just been marked running is never mistaken for a dead one.
 func (l *Ledger) MarkRunState(runID, state string) error {
 	now := nowRFC3339()
-	_, err := l.db.Exec(`UPDATE runs SET state = ?, ended_at = CASE WHEN ? IN ('completed','failed','cancelled','unknown') THEN ? ELSE ended_at END WHERE id = ?`,
-		state, state, now, runID)
+	_, err := l.db.Exec(`UPDATE runs SET state = ?, ended_at = CASE WHEN ? IN ('completed','failed','cancelled','unknown') THEN ? ELSE ended_at END, last_heartbeat = CASE WHEN ? IN ('completed','failed','cancelled','unknown') THEN last_heartbeat ELSE ? END WHERE id = ?`,
+		state, state, now, state, now, runID)
 	return err
 }
 
@@ -306,17 +457,64 @@ func (l *Ledger) QueuedTasks() ([]string, error) {
 	return ids, rows.Err()
 }
 
-// RecoverOnOpen marks stale 'running' runs as 'unknown' (no live instance
-// can own them after a restart) and returns queued task IDs plus the run
-// IDs newly marked unknown. It never resurrects a run.
+// RecoverOnOpen marks stale 'running' runs as 'unknown' and releases
+// their leases, returning queued task IDs plus all 'unknown' run IDs.
+// Only stale runs are touched: in shared mode another root may still be
+// running them, and a fresh heartbeat proves it. A run with no heartbeat
+// and no held lease is stale by definition; one with a held lease falls
+// back to the lease's acquired_at. It never resurrects a run.
 func (l *Ledger) RecoverOnOpen(ctx context.Context) (queued []string, unknown []string, err error) {
-	if _, err := l.db.ExecContext(ctx, `UPDATE runs SET state = 'unknown', ended_at = ? WHERE state = 'running'`, nowRFC3339()); err != nil {
-		return nil, nil, err
-	}
-	rows, err := l.db.QueryContext(ctx, `SELECT id FROM runs WHERE state = 'unknown' ORDER BY rowid`)
+	now := time.Now().UTC()
+	cutoff := now.Add(-leaseStaleAfter)
+	nowStr := now.Format(time.RFC3339Nano)
+	rows, err := l.db.QueryContext(ctx, `SELECT id, last_heartbeat FROM runs WHERE state = 'running' ORDER BY rowid`)
 	if err != nil {
 		return nil, nil, err
 	}
+	type running struct{ id, heartbeat string }
+	var live []running
+	for rows.Next() {
+		var r running
+		if err := rows.Scan(&r.id, &r.heartbeat); err != nil {
+			rows.Close()
+			return nil, nil, err
+		}
+		live = append(live, r)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	for _, r := range live {
+		stale := false
+		if hb, ok := parseRFC3339(r.heartbeat); ok {
+			stale = hb.Before(cutoff)
+		} else {
+			// No heartbeat: only a recently acquired held lease
+			// (owner dispatched but has not stamped yet) proves life.
+			var acquiredAt string
+			qerr := l.db.QueryRowContext(ctx, `SELECT acquired_at FROM leases WHERE run_id = ? AND released_at = '' ORDER BY acquired_at DESC LIMIT 1`, r.id).Scan(&acquiredAt)
+			if qerr != nil {
+				stale = true // no held lease
+			} else if acq, ok := parseRFC3339(acquiredAt); !ok || acq.Before(cutoff) {
+				stale = true
+			}
+		}
+		if !stale {
+			continue
+		}
+		if _, err := l.db.ExecContext(ctx, `UPDATE runs SET state = 'unknown', ended_at = ? WHERE id = ? AND state = 'running'`, nowStr, r.id); err != nil {
+			return nil, nil, err
+		}
+		if _, err := l.db.ExecContext(ctx, `UPDATE leases SET released_at = ?, release_reason = 'recovered' WHERE run_id = ? AND released_at = ''`, nowStr, r.id); err != nil {
+			return nil, nil, err
+		}
+	}
+	unknownRows, err := l.db.QueryContext(ctx, `SELECT id FROM runs WHERE state = 'unknown' ORDER BY rowid`)
+	if err != nil {
+		return nil, nil, err
+	}
+	rows = unknownRows
 	for rows.Next() {
 		var id string
 		if err := rows.Scan(&id); err != nil {

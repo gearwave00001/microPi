@@ -30,9 +30,18 @@ Most of the tree is PiG. µPi's own code is in these places, and a µPi change i
 | bash file writes, self-kill guard | `internal/codingagent/tools/bash_file_writes.go`, `bash_self_kill.go` |
 | Compaction-ahead, tool-result pruning | `internal/codingagent/compaction` |
 | Wiring into the session | `coding/session*.go`, `coding/session_tool_registry.go` |
+| Capacity gate, shared delegation ledger | `coding/subagents/gate.go`, `coding/subagents/ledger.go` |
 | Release, installers, self-update | `.github/workflows/release.yml`, `install.sh`, `install.ps1`, `internal/codingagent/micropi_update.go` |
 
 The µPi TypeScript sources these were ported from are on the `pi-bolt` branch; a ported function names its origin in a comment.
+
+## Capacity gate — source of truth (read before any delegation reasoning)
+
+- Ledger path is `subagents.capacityGate.sharedLedgerPath` in `~/.micropi/agent/settings.json`. It is a setting, not a filesystem convention: never infer it from filenames. `sessions/*/delegation-ledger.db` is the unconfigured fallback layout, not the shared ledger.
+- Slot check is `manage_subagents{action:"hosts"}` — the only occupancy instrument. Do not guess capacity from the filesystem or from prior conversation.
+- Before each delegation wave, run `hosts`. A route showing `active > 0` while no subagent of yours is running is a leaked lease. Routes are `capacityMode: "hard"`, so a leaked lease permanently subtracts capacity until reaped.
+- The gate reaps stale leases automatically (heartbeat staleness, `coding/subagents/ledger.go`); do not hand-edit the ledger DB. If a leak survives the stale window, that is a harness bug to fix, not a DB to patch by hand.
+- Never conclude absence from a capped or elided result. If output says lines were omitted or points to a saved log, re-run narrowed or read the log first — and no `| head` on an existence check. A negative claim needs exhaustive coverage.
 
 ## Code Quality
 

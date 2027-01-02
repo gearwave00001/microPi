@@ -272,7 +272,12 @@ func (m *Manager) executeInvoke(ctx context.Context, parentID string, parentDept
 	if len(input.Subagents) == 0 {
 		return extension.AgentToolResult{}, errors.New("subagents list must not be empty")
 	}
-	if m.ensureGate() != nil {
+	if m.Config().CapacityGate.Enabled {
+		// Fail closed: a configured shared ledger that cannot be opened
+		// is an error, never a silent fallthrough to ungated launches.
+		if err := m.ensureGateShared(m.Config()); err != nil {
+			return extension.AgentToolResult{}, err
+		}
 		return m.executeInvokeGated(ctx, parentID, parentDepth, input.Subagents, input.Wait, input.Wave)
 	}
 
