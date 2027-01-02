@@ -515,7 +515,7 @@ func (c *Controller) executeVibecodeDispatch(ctx context.Context, wf, reason, ta
 		if peers < minHydraPeers || peers > maxHydraPeers {
 			peers = defaultHydraPeers
 		}
-		c.startHydra(task, peers)
+		c.startHydra(task, peers, fanOutVaried)
 	case "goal":
 		c.startGoal(task)
 	case "teamwork":

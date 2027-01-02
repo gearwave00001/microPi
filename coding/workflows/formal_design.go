@@ -26,15 +26,26 @@ Every design and verification step MUST be driven through the injected formal-de
 
 Follow this 4-phase workflow:`
 
-func buildFormalDesignPrompt(peers int) string {
+func buildFormalDesignPrompt(peers int, shape fanOutShape, routes []string) string {
 	var b strings.Builder
 	b.WriteString(formalDesignPromptBase)
 
 	b.WriteString("\n\nPhase 1 — Ground Dom (Hydra Parallel Research) & Build Composition Graph:")
-	if peers >= 2 {
+	switch {
+	case shape == fanOutFocusPanel && len(routes) > 0:
+		// µPi: focus-panel — every configured route grounds the same
+		// objective with the identical brief, so fact-set differences
+		// reflect the model, not the question.
+		fmt.Fprintf(&b, "\n- FOCUS-PANEL: launch exactly one read-only peer per route (%s) via invoke_subagent (type_name: research or architect), each with the IDENTICAL grounding brief and %s. Do not split the objective into different angles per peer — every route answers the same question so their Dom facts are directly comparable. Peers may cross-check findings via send_message (1-2 bounded rounds, citing exact file:line evidence) before you synthesize.", fanOutRouteList(routes), fanOutRoutePin(routes))
+	case shape == fanOutCouncil && len(routes) > 0:
+		// µPi: council — the full angle set goes to every route,
+		// dispatched angle-by-angle so a full route queues per wave.
+		fmt.Fprintf(&b, "\n- COUNCIL: decompose grounding into %d distinct angles (codebase ground truth, invariants/contracts, edge cases & tests, external docs/API specs if relevant). Dispatch angle-by-angle: for each angle, launch one read-only peer per route (%s) via invoke_subagent (type_name: research or architect) with %s, and collect the wave before dispatching the next angle. Every route sees the full angle set — do not move a peer to a different route.", peers, fanOutRouteList(routes), fanOutRoutePin(routes))
+		b.WriteString("\n- Hydra peer-to-peer cross-checking: once peers report initial findings, instruct them to cross-check and challenge each other's assumptions via send_message (1-2 bounded rounds, citing exact file:line evidence) before you synthesize.")
+	case peers >= 2:
 		fmt.Fprintf(&b, "\n- Launch %d parallel read-only Hydra peers via invoke_subagent (research / architect) covering distinct angles (codebase ground truth, invariants/contracts, edge cases & tests, external docs/API specs if relevant).", peers)
 		b.WriteString("\n- Hydra peer-to-peer cross-checking: once peers report initial findings, instruct them to cross-check and challenge each other's assumptions via send_message (1-2 bounded rounds, citing exact file:line evidence) before you synthesize.")
-	} else {
+	default:
 		b.WriteString("\n- Inspect the codebase read-only to gather existing types, invariants, auth/state rules, and tests.")
 	}
 	b.WriteString("\n- Record verified codebase facts via spec_graph(action: \"set_domain_facts\") with exact file:line anchors.")
@@ -63,17 +74,22 @@ func buildFormalDesignPrompt(peers int) string {
 	return b.String()
 }
 
-func parseFormalDesignArgs(raw string, defaultPeers int) (task string, peers int) {
+func parseFormalDesignArgs(raw string, defaultPeers int) (task string, peers int, shape fanOutShape, ok bool) {
 	if defaultPeers < 1 {
 		defaultPeers = defaultHydraPeers
 	}
 	peers = defaultPeers
+	var council, focusPanel bool
 	tokens := strings.Fields(strings.TrimSpace(raw))
 	var rest []string
 	for i := 0; i < len(tokens); i++ {
 		tok := tokens[i]
 		lower := strings.ToLower(tok)
 		switch {
+		case lower == "--council":
+			council = true
+		case lower == "--focus-panel":
+			focusPanel = true
 		case lower == "--peers" || lower == "-p":
 			if i+1 < len(tokens) {
 				if n, err := strconv.Atoi(tokens[i+1]); err == nil && n >= 1 {
@@ -100,14 +116,16 @@ func parseFormalDesignArgs(raw string, defaultPeers int) (task string, peers int
 			rest = append(rest, tok)
 		}
 	}
-	return strings.TrimSpace(strings.Join(rest, " ")), peers
+	shape, ok = resolveFanOut(council, focusPanel)
+	return strings.TrimSpace(strings.Join(rest, " ")), peers, shape, ok
 }
 
-func (c *Controller) startFormalDesign(task string, peers int) {
+func (c *Controller) startFormalDesign(task string, peers int, shape fanOutShape) {
 	c.deactivateOtherModes("formal-design")
 	c.mu.Lock()
 	c.activeMode = "formal-design"
 	c.formalDesignPeers = peers
+	c.formalDesignFanOut = shape
 	c.formalDesignOrigin = true
 	c.z3DownloadDeclined = false
 	if c.plan == nil {
@@ -148,6 +166,7 @@ func (c *Controller) exitFormalDesign() {
 		c.activeMode = ""
 	}
 	c.formalDesignPeers = 0
+	c.formalDesignFanOut = fanOutVaried
 	c.formalDesignOrigin = false
 	c.mu.Unlock()
 	c.syncActiveWorkflowTools()
@@ -168,7 +187,7 @@ func (c *Controller) formalDesignContextMessage() string {
 				peers = defaultHydraPeers
 			}
 		}
-		msg := buildFormalDesignPrompt(peers)
+		msg := buildFormalDesignPrompt(peers, c.formalDesignFanOut, c.config().Hydra.PeerRoutes)
 		if c.plan.Title != "" {
 			msg += "\n\nCurrent formal design objective: " + c.plan.Title
 		}
@@ -223,7 +242,7 @@ func (c *Controller) validateFormalDesignApprovalLocked(requireSignOff bool) err
 
 func registerFormalDesignCommand(pi extension.API) {
 	pi.RegisterCommand("formal-design", extension.CommandOptions{
-		Description: "Formal KAOS / Assume-Guarantee decomposition with Z3 SMT proofs, solver-gated clarification, and roundtrip verification (/formal-design [--peers N] [task|status|approve|exit])",
+		Description: "Formal KAOS / Assume-Guarantee decomposition with Z3 SMT proofs, solver-gated clarification, and roundtrip verification (/formal-design [--peers N] [--council|--focus-panel] [task|status|approve|exit])",
 		Group:       "Workflow",
 		Handler: func(ctx context.Context, args string) error {
 			ctrl, err := controllerFromCtx(ctx, pi)
@@ -278,10 +297,22 @@ func registerFormalDesignCommand(pi extension.API) {
 			if defaultPeers <= 0 {
 				defaultPeers = defaultHydraPeers
 			}
-			task, peers := parseFormalDesignArgs(trimmed, defaultPeers)
-			ctrl.startFormalDesign(task, peers)
+			task, peers, shape, ok := parseFormalDesignArgs(trimmed, defaultPeers)
+			if !ok {
+				if ui != nil {
+					ui.Notify("--council and --focus-panel are mutually exclusive.", "warning")
+				}
+				return nil
+			}
+			if shape.requiresRoutes() && len(ctrl.config().Hydra.PeerRoutes) == 0 {
+				if ui != nil {
+					ui.Notify(fmt.Sprintf("--%s requires workflows.hydra.peerRoutes to be configured.", shape.name()), "warning")
+				}
+				return nil
+			}
+			ctrl.startFormalDesign(task, peers, shape)
 			if ui != nil {
-				ui.Notify(fmt.Sprintf("Entered /formal-design mode (strict read-only: KAOS/A-G + Z3 + Roundtrip, %d discovery peer(s)).", peers), "info")
+				ui.Notify(fmt.Sprintf("Entered /formal-design mode (strict read-only: KAOS/A-G + Z3 + Roundtrip, %d discovery peer(s), %s fan-out).", peers, shape.name()), "info")
 			}
 			if task != "" {
 				prompt := fmt.Sprintf("Run /formal-design for: %s\n\n1. Inspect the codebase read-only and record verified DomainFacts (Dom) via spec_graph(set_domain_facts).\n2. Decompose top-down into typed KAOS / Assume-Guarantee nodes (composite/formal/contract/ui) and sibling edges via spec_graph.\n3. Verify formal leaves, refinements, compatibility edges, and ambiguity with smt_check; use formal_clarify ONLY on solver hits or Dom-checked boundaries.\n4. Run formal_roundtrip (backtranslate -> check_equivalence -> sign_off) on every formal leaf, then persist the Lean plan via plan_update.", task)

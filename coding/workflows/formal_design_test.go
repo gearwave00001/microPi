@@ -120,7 +120,7 @@ func TestFormalDesignAndVerifyToolsAreModeGated(t *testing.T) {
 		}
 	}
 
-	ctrl.startFormalDesign("Design auth state machine", 2)
+	ctrl.startFormalDesign("Design auth state machine", 2, fanOutVaried)
 	active = ctrl.pi.GetActiveTools()
 	for _, want := range []string{"plan_update", "spec_graph", "smt_check", "formal_clarify", "formal_discuss", "formal_roundtrip"} {
 		if !slices.Contains(active, want) {
@@ -174,7 +174,7 @@ func TestFormalDesignReadOnlyAndClarifyGuard(t *testing.T) {
 	ctrl := forSession(sess, pi)
 	defer releaseSession(sess)
 	ctrl.rememberUI(ui)
-	ctrl.startFormalDesign("Checklist workflow", 2)
+	ctrl.startFormalDesign("Checklist workflow", 2, fanOutVaried)
 
 	if blocked, _ := ctrl.checkPlanToolCall("edit", map[string]any{"path": "a.go"}); !blocked {
 		t.Fatal("expected edit to be blocked in /formal-design")
@@ -247,7 +247,7 @@ func TestFormalDesignZ3MissingPromptsAndHardStops(t *testing.T) {
 	mgr := smt.NewManager(svcs.AgentDir())
 	mgr.LookPath = func(string) (string, error) { return "", errors.New("not on PATH") }
 	ctrl.smtMgr = mgr
-	ctrl.startFormalDesign("Auth proof", 1)
+	ctrl.startFormalDesign("Auth proof", 1, fanOutVaried)
 
 	ctx := sessionTestCtx(sess)
 	sgTool := specGraphTool(pi)
@@ -379,7 +379,7 @@ func TestFormalDesignApprovalGateAndAutoVerify(t *testing.T) {
 	ctrl := forSession(sess, pi)
 	defer releaseSession(sess)
 	ctrl.rememberUI(ui)
-	ctrl.startFormalDesign("Auth workflow", 1)
+	ctrl.startFormalDesign("Auth workflow", 1, fanOutVaried)
 
 	ctx := sessionTestCtx(sess)
 	sgTool := specGraphTool(pi)
@@ -568,7 +568,7 @@ func TestFormalDiscussAndClarifyBranchEscalation(t *testing.T) {
 	ctrl := forSession(sess, pi)
 	defer releaseSession(sess)
 	ctrl.rememberUI(ui)
-	ctrl.startFormalDesign("Checklist policy", 1)
+	ctrl.startFormalDesign("Checklist policy", 1, fanOutVaried)
 
 	ctx := sessionTestCtx(sess)
 	sgTool := specGraphTool(pi)
@@ -675,7 +675,7 @@ func TestFormalRoundtripSignOffBranchDiscussion(t *testing.T) {
 	ctrl := forSession(sess, pi)
 	defer releaseSession(sess)
 	ctrl.rememberUI(ui)
-	ctrl.startFormalDesign("PR evidence completeness", 1)
+	ctrl.startFormalDesign("PR evidence completeness", 1, fanOutVaried)
 
 	ctx := sessionTestCtx(sess)
 	sgTool := specGraphTool(pi)

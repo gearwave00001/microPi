@@ -28,11 +28,16 @@ type Controller struct {
 	pi   extension.API
 
 	mu                 sync.Mutex
-	activeMode         string // "" | "grill" | "plan" | "formal-design" | "verify" | "goal" | "teamwork" | "swarm" | "hydra" | "autoresearch"
+	activeMode         string // "" | "grill" | "plan" | "sketchpad" | "formal-design" | "verify" | "goal" | "teamwork" | "swarm" | "hydra" | "autoresearch"
 	grillTopic         string
 	hydraTopic         string
 	hydraPeers         int
+	hydraFanOut        fanOutShape
 	formalDesignPeers  int
+	formalDesignFanOut fanOutShape
+	sketchpadPeers     int
+	sketchpadFast      bool
+	sketchpadFanOut    fanOutShape
 	formalDesignOrigin bool
 	formalGraph        *FormalDesignGraph
 	verify             *VerifyReport
@@ -458,6 +463,8 @@ func (c *Controller) deactivateOtherModes(keepMode string) {
 		c.stopGrill()
 	case "plan":
 		c.exitPlan()
+	case "sketchpad":
+		c.exitSketchpad()
 	case "formal-design":
 		c.exitFormalDesign()
 	case "verify":
@@ -477,7 +484,7 @@ func (c *Controller) deactivateOtherModes(keepMode string) {
 
 func modeDisablesUpdateSteps(mode string) bool {
 	switch mode {
-	case "plan", "formal-design", "verify", "goal", "teamwork", "swarm", "autoresearch":
+	case "plan", "sketchpad", "formal-design", "verify", "goal", "teamwork", "swarm", "autoresearch":
 		return true
 	default:
 		return false
@@ -514,7 +521,7 @@ func (c *Controller) syncActiveWorkflowTools() {
 		want["vibecode_dispatch"] = true
 	}
 	switch mode {
-	case "plan":
+	case "plan", "sketchpad":
 		want["plan_update"] = true
 	case "formal-design":
 		// µPi: formal-design tools are injected ONLY while /formal-design is active.
@@ -767,6 +774,21 @@ func formatStatusPill(s coding.WorkflowSnapshot) string {
 			parts = append(parts, "plan (awaiting approval)")
 		default:
 			parts = append(parts, "plan (read-only)")
+		}
+	case "sketchpad":
+		switch {
+		case s.Plan != nil && s.Plan.Executing:
+			done := 0
+			for _, st := range s.Plan.Steps {
+				if st.Completed {
+					done++
+				}
+			}
+			parts = append(parts, fmt.Sprintf("sketchpad %d/%d", done, len(s.Plan.Steps)))
+		case s.Plan != nil && s.Plan.AwaitApprove:
+			parts = append(parts, "sketchpad (awaiting approval)")
+		default:
+			parts = append(parts, "sketchpad (read-only)")
 		}
 	case "formal-design":
 		switch {

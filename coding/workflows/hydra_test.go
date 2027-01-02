@@ -12,43 +12,43 @@ import (
 )
 
 func TestParseHydraArgs(t *testing.T) {
-	peers, topic := parseHydraArgs("4 Compare solid state batteries")
+	peers, topic, _, _ := parseHydraArgs("4 Compare solid state batteries")
 	if peers != 4 || topic != "Compare solid state batteries" {
 		t.Fatalf("parseHydraArgs(4 ...) = (%d, %q), want (4, Compare solid state batteries)", peers, topic)
 	}
-	peers, topic = parseHydraArgs("4\tCompare solid state batteries")
+	peers, topic, _, _ = parseHydraArgs("4\tCompare solid state batteries")
 	if peers != 4 || topic != "Compare solid state batteries" {
 		t.Fatalf("parseHydraArgs(4\\t...) = (%d, %q), want (4, Compare solid state batteries)", peers, topic)
 	}
-	peers, topic = parseHydraArgs("4\nCompare solid state batteries")
+	peers, topic, _, _ = parseHydraArgs("4\nCompare solid state batteries")
 	if peers != 4 || topic != "Compare solid state batteries" {
 		t.Fatalf("parseHydraArgs(4\\n...) = (%d, %q), want (4, Compare solid state batteries)", peers, topic)
 	}
-	peers, topic = parseHydraArgs("  5\r\n  Multi-line\nresearch  ")
+	peers, topic, _, _ = parseHydraArgs("  5\r\n  Multi-line\nresearch  ")
 	if peers != 5 || topic != "Multi-line\nresearch" {
 		t.Fatalf("parseHydraArgs(5\\r\\n...) = (%d, %q), want (5, Multi-line\\nresearch)", peers, topic)
 	}
-	peers, topic = parseHydraArgs("4")
+	peers, topic, _, _ = parseHydraArgs("4")
 	if peers != 4 || topic != "" {
 		t.Fatalf("parseHydraArgs(4) = (%d, %q), want (4, \"\")", peers, topic)
 	}
-	peers, topic = parseHydraArgs("Compare Voyager 1 and Voyager 2")
+	peers, topic, _, _ = parseHydraArgs("Compare Voyager 1 and Voyager 2")
 	if peers != defaultHydraPeers || topic != "Compare Voyager 1 and Voyager 2" {
 		t.Fatalf("parseHydraArgs(default) = (%d, %q), want (%d, Compare Voyager 1 and Voyager 2)", peers, topic, defaultHydraPeers)
 	}
-	peers, topic = parseHydraArgs("99 out of range")
+	peers, topic, _, _ = parseHydraArgs("99 out of range")
 	if peers != defaultHydraPeers || topic != "99 out of range" {
 		t.Fatalf("parseHydraArgs(99) = (%d, %q), want default peers", peers, topic)
 	}
-	peers, topic = parseHydraArgs("1 too few")
+	peers, topic, _, _ = parseHydraArgs("1 too few")
 	if peers != defaultHydraPeers || topic != "1 too few" {
 		t.Fatalf("parseHydraArgs(1) = (%d, %q), want default peers", peers, topic)
 	}
-	peers, topic = parseHydraArgs("-3 negative")
+	peers, topic, _, _ = parseHydraArgs("-3 negative")
 	if peers != defaultHydraPeers || topic != "-3 negative" {
 		t.Fatalf("parseHydraArgs(-3) = (%d, %q), want default peers", peers, topic)
 	}
-	peers, topic = parseHydraArgs("4294967300 vs 4294967301")
+	peers, topic, _, _ = parseHydraArgs("4294967300 vs 4294967301")
 	if peers != defaultHydraPeers || topic != "4294967300 vs 4294967301" {
 		t.Fatalf("parseHydraArgs(4294967300 vs 4294967301) = (%d, %q), want (%d, %q)", peers, topic, defaultHydraPeers, "4294967300 vs 4294967301")
 	}
@@ -89,7 +89,7 @@ func TestHydraControllerLifecycleAndPrompt(t *testing.T) {
 		t.Fatalf("expected no subscriber notification when stopping inactive hydra, got %d", notified)
 	}
 
-	c.startHydra("Nuclear fusion milestones 2026", 4)
+	c.startHydra("Nuclear fusion milestones 2026", 4, fanOutVaried)
 	if c.activeMode != "hydra" || c.hydraPeers != 4 {
 		t.Fatalf("unexpected hydra state: mode=%q peers=%d", c.activeMode, c.hydraPeers)
 	}
@@ -110,7 +110,7 @@ func TestHydraControllerLifecycleAndPrompt(t *testing.T) {
 	}
 
 	// Regression: peers > math.MaxUint32 must saturate to maxHydraPeers instead of wrapping to 0 -> defaultHydraPeers.
-	c.startHydra("topic", 1<<32)
+	c.startHydra("topic", 1<<32, fanOutVaried)
 	if c.hydraPeers != maxHydraPeers {
 		t.Fatalf("startHydra(topic, 1<<32) set peers=%d, want %d", c.hydraPeers, maxHydraPeers)
 	}
@@ -137,7 +137,7 @@ func TestHydraModeSwitchingAndUpdateSteps(t *testing.T) {
 	ctrl.autoresearchPlanGoal = "stale benchmark"
 	ctrl.mu.Unlock()
 
-	ctrl.startHydra("Compare European battery pilots", 4)
+	ctrl.startHydra("Compare European battery pilots", 4, fanOutVaried)
 	ctrl.mu.Lock()
 	arPlanning := ctrl.autoresearchPlanning
 	arGoal := ctrl.autoresearchPlanGoal
@@ -161,7 +161,7 @@ func TestHydraModeSwitchingAndUpdateSteps(t *testing.T) {
 	}
 
 	// Switching goal -> hydra restores update_steps.
-	ctrl.startHydra("Follow-up research", 3)
+	ctrl.startHydra("Follow-up research", 3, fanOutVaried)
 	if !slices.Contains(pi.GetActiveTools(), "update_steps") {
 		t.Fatalf("update_steps should be restored when switching from /goal to /hydra, got %v", pi.GetActiveTools())
 	}
@@ -169,7 +169,7 @@ func TestHydraModeSwitchingAndUpdateSteps(t *testing.T) {
 
 func TestHydraSnapshotStatusPillAndAction(t *testing.T) {
 	c := &Controller{subscribers: make(map[int]func(coding.WorkflowSnapshot))}
-	c.startHydra("Solid-state batteries", 5)
+	c.startHydra("Solid-state batteries", 5, fanOutVaried)
 
 	snap := c.Snapshot()
 	if snap.ActiveMode != "hydra" || snap.HydraTopic != "Solid-state batteries" || snap.HydraPeers != 5 {
@@ -224,7 +224,7 @@ func TestHydraStopCommandWhenInactive(t *testing.T) {
 		t.Fatalf("expected inactive notice %q, got %v", "/hydra is not active.", notices)
 	}
 
-	ctrl.startHydra("Quantum error correction", 3)
+	ctrl.startHydra("Quantum error correction", 3, fanOutVaried)
 	if err := handler(ctx, "stop"); err != nil {
 		t.Fatalf("/hydra stop (active) returned error: %v", err)
 	}
